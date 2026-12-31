@@ -19,6 +19,9 @@ constexpr USHORT  kIfaceVersion  = 0U;
 constexpr ULONG   kIfaceTag      = 0x49554D4DU; // 'MMUI'
 constexpr ULONG   kVideoClientId = kActiveSocProfile.smmuClientId; // qcsmmu7325.inf 0\S2CB\0x04 (VIDEO)
 constexpr UCHAR   kVideoBankCb10 = kActiveSocProfile.smmuCbIndex;  // CB10 = S1_VIDEO_HLOS (SID 0x2180 / MASK 0x0020)
+constexpr UCHAR   kVideoBankCb11 = 0x0BU;                          // CB11 = S1_VIDEO_HLOS_P (SID 0x2187 / MASK 0x0000, VM=0x04)
+constexpr UCHAR   kVideoBankCb14 = 0x0EU;                          // CB14 = S1_VIDEO_INT (SID 0x2184 / MASK 0x0020, VM=0x40 CP_NP)
+constexpr ULONG   kMaxExtraBanks = 4U;
 constexpr ULONG   kMaxRecords    = 12U;
 constexpr ULONG64 kNoAddress     = 1ULL;
 constexpr ULONG64 kReserveUnit   = 0x4000ULL;
@@ -65,6 +68,7 @@ struct Interface {
 static_assert(sizeof(Interface) == kIfaceSize, "qcsmmu7325 Interface ABI");
 
 struct Mapping {
+    bool     NeedsReclaim = false; // Includes indeterminate MP_ASSIGN completion.
     void*    Reservation = nullptr;
     PMDL     Mdl         = nullptr;
     uint8_t* Va          = nullptr;
@@ -88,6 +92,8 @@ public:
     bool IsOpen() const noexcept { return m_queried && m_bank != nullptr; }
     bool IsActive() const noexcept { return m_active; }
     uint32_t BankCount() const noexcept { return m_bankCount; }
+    uint32_t ActiveBankMask() const noexcept { return m_activeBankMask; }
+    uint32_t PresentBankMask() const noexcept { return m_presentBankMask; }
 
     NTSTATUS OpenAndActivate() noexcept {
         if (m_active) return STATUS_SUCCESS;
@@ -104,6 +110,12 @@ public:
             m_assoc = m_i.VcmAssoc(m_vcm, m_bank, 0U);
             if (!m_assoc) return STATUS_UNSUCCESSFUL;
         }
+        // Only the other HLOS bank (CB11) can share this VCM.
+        for (ULONG n = 0; n < m_extraCount; ++n) {
+            if (!m_extra[n].Assoc && m_extra[n].Handle) {
+                m_extra[n].Assoc = m_i.VcmAssoc(m_vcm, m_extra[n].Handle, 0U);
+            }
+        }
         if (!m_powered) {
             NTSTATUS st = m_i.SetState(m_i.Context, TRUE);
             if (!NT_SUCCESS(st)) return st;
@@ -113,6 +125,18 @@ public:
             NTSTATUS st = m_i.VcmActivate(m_assoc);
             if (!NT_SUCCESS(st)) return st;
             m_active = true;
+            m_activeBankMask |= (1U << kVideoBankCb10);
+        }
+        for (ULONG n = 0; n < m_extraCount; ++n) {
+            if (m_extra[n].Assoc && !m_extra[n].Active) {
+                if (NT_SUCCESS(m_i.VcmActivate(m_extra[n].Assoc))) {
+                    m_extra[n].Active = true;
+                    if (m_extra[n].Bank < 32U) m_activeBankMask |= (1U << m_extra[n].Bank);
+                } else {
+                    (void)m_i.VcmDisassoc(m_extra[n].Assoc);
+                    m_extra[n].Assoc = nullptr;
+                }
+            }
         }
         return STATUS_SUCCESS;
     }
@@ -185,13 +209,69 @@ public:
         return STATUS_SUCCESS;
     }
 
+    // Lazy, separate address space. Never mirror HLOS mappings into CP_NP.
+    NTSTATUS ActivateNonPixel() noexcept {
+        if (!m_active || !m_npBank) return STATUS_NOT_SUPPORTED;
+        if (m_npActive) return STATUS_SUCCESS;
+        if (!m_npVcm) m_npVcm = m_i.VcmCreate(kVenusCpNonPixStart, kVenusCpNonPixSize, kCpNpVcmFlag);
+        if (!m_npVcm) return STATUS_INSUFFICIENT_RESOURCES;
+        if (!m_npAssoc) m_npAssoc = m_i.VcmAssoc(m_npVcm, m_npBank, 0U);
+        if (!m_npAssoc) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        const NTSTATUS st = m_i.VcmActivate(m_npAssoc);
+        if (NT_SUCCESS(st)) {
+            m_npActive = true;
+            m_activeBankMask |= 1U << kVideoBankCb14;
+        }
+        return st;
+    }
+
+    // Caller tracks the slot even on failure. A single contiguous extent lets
+    // SCM transfer the complete payload atomically with one region descriptor.
+    NTSTATUS MapArpPages(uint32_t bytes, Mapping& m) noexcept {
+        if (!m_npActive || m.Mdl || !bytes || bytes > kVenusCpNonPixSize) return STATUS_INVALID_PARAMETER;
+        m.Size = static_cast<uint32_t>((bytes + kReserveUnit - 1ULL) & ~(kReserveUnit - 1ULL));
+        PHYSICAL_ADDRESS low{}, high{}, skip{};
+        high.QuadPart = kMaxPhysAddr32;
+        m.Mdl = MmAllocatePagesForMdlEx(low, high, skip, m.Size, MmWriteCombined,
+            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
+        if (!m.Mdl) return STATUS_INSUFFICIENT_RESOURCES;
+        if (MmGetMdlByteCount(m.Mdl) != m.Size || MmGetMdlByteOffset(m.Mdl)) return STATUS_INVALID_ADDRESS;
+        const auto* pfns = MmGetMdlPfnArray(m.Mdl);
+        for (ULONG i = 0; i < (m.Size >> PAGE_SHIFT); ++i) {
+            if (pfns[i] != pfns[0] + i || pfns[i] > (kMaxPhysAddr32 >> PAGE_SHIFT)) return STATUS_INVALID_ADDRESS;
+        }
+        // Finish initialization and drop the temporary VA before HLOS loses access.
+        void* va = MmMapLockedPagesSpecifyCache(m.Mdl, KernelMode, MmWriteCombined, nullptr,
+                                                 FALSE, NormalPagePriority | MdlMappingNoExecute);
+        if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(va, m.Size);
+        KeMemoryBarrier();
+        KeFlushIoBuffers(m.Mdl, FALSE, TRUE);
+        KeFlushIoBuffers(m.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
+        MmUnmapLockedPages(va, m.Mdl);
+        m.Reservation = m_i.VcmReserve(m_npVcm, m.Size, kReserveFlags);
+        if (!m.Reservation) return STATUS_INSUFFICIENT_RESOURCES;
+        const NTSTATUS st = m_i.VcmBack(m.Reservation, m.Mdl);
+        if (!NT_SUCCESS(st)) return st;
+        m.Backed = true;
+        const ULONG64 da = m_i.VcmGetDevAddr(m.Reservation);
+        if (!ValidCpNpRange(da, m.Size)) return STATUS_INVALID_ADDRESS;
+        m.Iova = static_cast<uint32_t>(da);
+        return STATUS_SUCCESS;
+    }
+
+    bool Unback(Mapping& m) noexcept {
+        if (!m.Backed) return true;
+        if (!m.Reservation || !NT_SUCCESS(m_i.VcmUnBack(m.Reservation))) return false;
+        m.Backed = false;
+        return true;
+    }
+
     bool UnmapAndFree(Mapping& m) noexcept {
+        if (m.NeedsReclaim || !Unback(m)) return false;
         if (!m.Reservation && !m.Mdl) return true;
         bool ok = true;
-        if (m.Backed && m.Reservation && m_i.VcmUnBack) {
-            if (!NT_SUCCESS(m_i.VcmUnBack(m.Reservation))) ok = false;
-            else m.Backed = false;
-        }
         if (ok && m.Reservation && m_i.VcmUnreserve) {
             if (!NT_SUCCESS(m_i.VcmUnreserve(m.Reservation))) ok = false;
             else m.Reservation = nullptr;
@@ -208,7 +288,28 @@ public:
         return ok;
     }
 
-    void DeactivateAndClose() noexcept {
+    bool DeactivateAndClose() noexcept {
+        if (m_npActive) {
+            if (!NT_SUCCESS(m_i.VcmDeactivate(m_npAssoc))) return false;
+            m_activeBankMask &= ~(1U << kVideoBankCb14);
+            m_npActive = false;
+        }
+        if (m_npAssoc) {
+            if (!NT_SUCCESS(m_i.VcmDisassoc(m_npAssoc))) return false;
+            m_npAssoc = nullptr;
+        }
+        if (m_npVcm) {
+            if (!NT_SUCCESS(m_i.VcmFree(m_npVcm))) return false;
+            m_npVcm = nullptr;
+        }
+        m_npBank = nullptr;
+        for (ULONG n = m_extraCount; n > 0U; --n) {
+            auto& ex = m_extra[n - 1U];
+            if (ex.Active && ex.Assoc && m_i.VcmDeactivate) {
+                (void)m_i.VcmDeactivate(ex.Assoc);
+                ex.Active = false;
+            }
+        }
         if (m_active && m_assoc && m_i.VcmDeactivate) {
             (void)m_i.VcmDeactivate(m_assoc);
             m_active = false;
@@ -216,6 +317,13 @@ public:
         if (m_powered && m_i.SetState) {
             (void)m_i.SetState(m_i.Context, FALSE);
             m_powered = false;
+        }
+        for (ULONG n = m_extraCount; n > 0U; --n) {
+            auto& ex = m_extra[n - 1U];
+            if (ex.Assoc && m_i.VcmDisassoc) {
+                (void)m_i.VcmDisassoc(ex.Assoc);
+                ex.Assoc = nullptr;
+            }
         }
         if (m_assoc && m_i.VcmDisassoc) {
             (void)m_i.VcmDisassoc(m_assoc);
@@ -235,7 +343,12 @@ public:
         }
         m_bank = nullptr;
         m_bankCount = 0U;
+        m_extraCount = 0U;
+        m_activeBankMask = 0U;
+        m_presentBankMask = 0U;
+        RtlZeroMemory(m_extra, sizeof(m_extra));
         RtlZeroMemory(&m_i, sizeof(m_i));
+        return true;
     }
 
 private:
@@ -304,10 +417,22 @@ private:
             return st;
         }
         m_bankCount = static_cast<uint32_t>(banks.Count);
+        m_extraCount = 0U;
+        m_presentBankMask = 0U;
+        m_activeBankMask = 0U;
+        RtlZeroMemory(m_extra, sizeof(m_extra));
         for (ULONG n = 0; n < m_bankCount && n < kMaxRecords; ++n) {
-            if (banks.Record[n].Bank == kVideoBankCb10 && banks.Record[n].Handle) {
-                m_bank = banks.Record[n].Handle;
-                break;
+            const auto& r = banks.Record[n];
+            if (r.Handle && r.Bank < 32U) m_presentBankMask |= (1U << r.Bank);
+            if (r.Bank == kVideoBankCb10 && r.Handle && !m_bank) {
+                m_bank = r.Handle;
+            } else if (r.Bank == kVideoBankCb14 && r.Handle) {
+                m_npBank = r.Handle;
+            } else if (r.Bank == kVideoBankCb11 &&
+                       r.Handle && m_extraCount < kMaxExtraBanks) {
+                m_extra[m_extraCount].Bank = r.Bank;
+                m_extra[m_extraCount].Handle = r.Handle;
+                ++m_extraCount;
             }
         }
         if (!m_bank) {
@@ -317,15 +442,30 @@ private:
         return STATUS_SUCCESS;
     }
 
-    PFILE_OBJECT m_file      = nullptr;
-    Interface    m_i         = {};
-    bool         m_queried   = false;
-    void*        m_bank      = nullptr;
-    uint32_t     m_bankCount = 0U;
-    void*        m_vcm       = nullptr;
-    void*        m_assoc     = nullptr;
-    bool         m_powered   = false;
-    bool         m_active    = false;
+    struct ExtraBank {
+        UCHAR Bank;
+        void* Handle;
+        void* Assoc;
+        bool  Active;
+    };
+
+    PFILE_OBJECT m_file            = nullptr;
+    Interface    m_i               = {};
+    bool         m_queried         = false;
+    void*        m_npBank          = nullptr;
+    void*        m_npVcm           = nullptr;
+    void*        m_npAssoc         = nullptr;
+    bool         m_npActive        = false;
+    void*        m_bank            = nullptr;
+    uint32_t     m_bankCount       = 0U;
+    ExtraBank    m_extra[kMaxExtraBanks] = {};
+    ULONG        m_extraCount      = 0U;
+    uint32_t     m_presentBankMask = 0U;
+    uint32_t     m_activeBankMask  = 0U;
+    void*        m_vcm             = nullptr;
+    void*        m_assoc           = nullptr;
+    bool         m_powered         = false;
+    bool         m_active          = false;
 };
 
 } // namespace epi::venus::smmu

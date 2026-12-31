@@ -93,6 +93,56 @@ struct VenusSmcCall {
 #pragma pack(pop)
 static_assert(sizeof(VenusSmcCall) == 0x58, "QCTREE_SMC_IN ABI size");
 
+// Encoder ARP (HFI INTERNAL_PERSIST) is the sole non-HLOS allocation.
+// qcsmmu7325 VCM flags are masks, distinct from the hypervisor VMIDs.
+constexpr uint32_t kCpNpVcmFlag = 0x40U;
+constexpr bool ValidCpNpRange(uint64_t addr, uint64_t bytes) noexcept {
+    return bytes && bytes <= kVenusCpNonPixSize && addr >= kVenusCpNonPixStart &&
+        !((addr | bytes) & 4095ULL) && addr - kVenusCpNonPixStart <= kVenusCpNonPixSize - bytes;
+}
+
+// SCM MP_ASSIGN uses three individually cache-line-aligned input arrays.
+struct ArpAssignment {
+    uint64_t address, bytes;
+    uint64_t pad0[6];
+    uint32_t source;
+    uint32_t pad1[15];
+    uint32_t destination, permissions;
+    uint64_t context;
+    uint32_t contextSize, reserved;
+};
+static_assert(offsetof(ArpAssignment, source) == 64 && offsetof(ArpAssignment, destination) == 128 &&
+              sizeof(ArpAssignment) == 152, "MP_ASSIGN descriptor ABI");
+
+// Ownership can change only after mapping, and return only after unback.
+// Mark pending before entering SCM, since a failed transport may lose the reply.
+constexpr bool ArpTransitionAllowed(bool backed, bool needsReclaim, bool reclaim) noexcept {
+    return needsReclaim == reclaim && backed != reclaim;
+}
+
+inline bool BuildArpAssignment(uint64_t pa, uint32_t size, uint64_t descPa, bool reclaim,
+                               ArpAssignment& desc, VenusSmcCall& smc) noexcept {
+    desc = {};
+    smc = {};
+    if (!pa || !descPa || !size || ((pa | size | descPa) & 4095ULL) ||
+        pa > kMaxPhysAddr32 || size - 1ULL > kMaxPhysAddr32 - pa || descPa > kMaxPhysAddr32 ||
+        (descPa >= pa && descPa < pa + size)) return false;
+    desc.address = pa;
+    desc.bytes = size;
+    desc.source = reclaim ? 11U : 3U;
+    desc.destination = reclaim ? 3U : 11U;
+    desc.permissions = reclaim ? 7U : 6U; // HLOS RWX / CP_NON_PIXEL RW
+    smc.smc_id = 0x02000C16U;
+    smc.param_id = 0x1117U;
+    smc.args[0] = descPa;
+    smc.args[1] = 16U;
+    smc.args[2] = descPa + offsetof(ArpAssignment, source);
+    smc.args[3] = 4U;
+    smc.args[4] = descPa + offsetof(ArpAssignment, destination);
+    smc.args[5] = 24U;
+    return true;
+}
+
 inline bool BuildPasInitImageSmc(uint32_t pasId, uint64_t metaPa, VenusSmcCall& out) noexcept {
     memset(&out, 0, sizeof(out));
     if (pasId == 0U || metaPa == 0ULL || metaPa > kMaxPhysAddr32) return false;

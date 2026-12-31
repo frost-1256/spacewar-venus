@@ -138,11 +138,13 @@ constexpr uint32_t kPropSysImageVersion            = 0x6U;
 constexpr uint32_t kPropSysUbwcConfig              = 0x8U;
 
 constexpr uint32_t kPropParamFrameSize             = 0x00001001U;
+constexpr uint32_t kPropParamUncompPlaneActualInfo = 0x00001002U;
 constexpr uint32_t kPropParamUncompFmtSelect       = 0x00001003U;
 constexpr uint32_t kPropParamProfileLevelCurrent   = 0x00001005U;
 constexpr uint32_t kPropParamCodecSupported        = 0x00001009U;
 constexpr uint32_t kPropParamWorkMode              = 0x00001015U;
 constexpr uint32_t kPropParamWorkRoute             = 0x00001017U;
+constexpr uint32_t kPropConfigFrameRate            = 0x00002001U;
 constexpr uint32_t kPropConfigVideoCoresUsage      = 0x00002002U;
 
 constexpr uint32_t kPropParamBufferCountActual     = 0x00201001U;
@@ -161,6 +163,63 @@ constexpr uint32_t kPropParamVdecOutputOrder       = 0x01203005U;
 constexpr uint32_t kPropParamVdecDpbCounts         = 0x0120300EU;
 constexpr uint32_t kPropConfigVdecEntropy          = 0x01204004U;
 constexpr uint32_t kPropParamCropOffsets           = 0x0700000EU;
+
+// Encoder properties (Linux hfi_helper.h, HFI v6 / IRIS2_1)
+// Note: MAX_BITRATE (0x02006007), SESSION_QP (0x02005006) & SESSION_QP_RANGE (0x02005008)
+// are NOT implemented on Venus 4xx/6xx; use SESSION_QP_RANGE_V2 (0x02005009).
+constexpr uint32_t kPropParamVencH264EntropyControl  = 0x02005002U;
+constexpr uint32_t kPropParamVencH264DeblockControl  = 0x02005003U;
+constexpr uint32_t kPropParamVencRateControl         = 0x02005004U;
+constexpr uint32_t kPropParamVencSessionQpRangeV2    = 0x02005009U;
+constexpr uint32_t kPropParamVencH264GenerateAudNal  = 0x02005016U;
+constexpr uint32_t kPropParamVencLtrMode             = 0x0200501CU;
+constexpr uint32_t kPropParamVencH264VuiTimingInfo   = 0x0200501EU;
+constexpr uint32_t kPropParamVencMaxNumBFrames       = 0x02005020U;
+constexpr uint32_t kPropParamVencH264Transform8x8    = 0x02005025U;
+constexpr uint32_t kPropConfigVencTargetBitrate      = 0x02006001U;
+constexpr uint32_t kPropConfigVencIdrPeriod          = 0x02006002U;
+constexpr uint32_t kPropConfigVencIntraPeriod        = 0x02006003U;
+constexpr uint32_t kPropConfigVencRequestSyncFrame   = 0x02006004U;
+constexpr uint32_t kPropConfigVencSyncFrameSeqHeader = 0x02006008U;
+
+constexpr uint32_t kRateControlOff                 = 0x01000001U;
+constexpr uint32_t kRateControlVbrVfr              = 0x01000002U;
+constexpr uint32_t kRateControlVbrCfr              = 0x01000003U;
+constexpr uint32_t kRateControlCbrVfr              = 0x01000004U;
+constexpr uint32_t kRateControlCbrCfr              = 0x01000005U;
+constexpr uint32_t kRateControlCq                  = 0x01000008U;
+
+constexpr uint32_t kH264ProfileBaseline            = 0x00000001U;
+constexpr uint32_t kH264ProfileMain                = 0x00000002U;
+constexpr uint32_t kH264ProfileHigh                = 0x00000004U;
+constexpr uint32_t kH264Level31                    = 0x00000200U;
+constexpr uint32_t kH264Level4                     = 0x00000800U;
+constexpr uint32_t kH264Level41                    = 0x00001000U;
+constexpr uint32_t kH264Level42                    = 0x00002000U;
+constexpr uint32_t kH264Level5                     = 0x00004000U;
+constexpr uint32_t kH264Level51                    = 0x00008000U;
+
+constexpr uint32_t kHevcProfileMain                = 0x00000001U;
+constexpr uint32_t kHevcLevel4                     = 0x00000020U;
+constexpr uint32_t kHevcLevel41                    = 0x00000040U;
+constexpr uint32_t kHevcLevel5                     = 0x00000080U;
+constexpr uint32_t kHevcLevel51                    = 0x00000100U;
+constexpr uint32_t kHevcTierMain                   = 0x00000001U;
+
+constexpr uint32_t kH264EntropyCavlc               = 0x00000001U;
+constexpr uint32_t kH264EntropyCabac               = 0x00000002U;
+constexpr uint32_t kH264CabacModel0                = 0x00000001U;
+constexpr uint32_t kH264DbModeDisable              = 0x00000001U;
+constexpr uint32_t kH264DbModeSkipSliceBoundary    = 0x00000002U;
+constexpr uint32_t kH264DbModeAllBoundary          = 0x00000003U;
+
+constexpr uint32_t kLtrModeDisable                 = 0x00000000U;
+constexpr uint32_t kPictureI                       = 0x00000001U;
+constexpr uint32_t kPictureP                       = 0x00000002U;
+constexpr uint32_t kPictureB                       = 0x00000004U;
+constexpr uint32_t kPictureIdr                     = 0x00000008U;
+
+constexpr uint32_t kIris2EncPersistSize            = 204800U;
 
 constexpr uint32_t kOutputOrderDisplay             = 0x01000001U;
 constexpr uint32_t kOutputOrderDecode              = 0x01000002U;
@@ -375,6 +434,59 @@ struct SessionSetPlaneConstraintsPkt {
     PlaneConstraints plane[2];
 };
 
+struct PlaneActualInfo {
+    int32_t  actual_stride;
+    uint32_t actual_plane_buffer_height;
+};
+
+struct SessionSetPlaneActualInfoPkt {
+    SessionHdrPkt   shdr;
+    uint32_t        num_properties;
+    uint32_t        property;
+    uint32_t        buffer_type;
+    uint32_t        num_planes;
+    PlaneActualInfo plane[2];
+};
+
+struct QuantizationV2 {
+    uint32_t qp_packed;
+    uint32_t layer_id;
+    uint32_t enable;
+    uint32_t reserved[3];
+};
+
+struct SessionSetQpRangeV2Pkt {
+    SessionHdrPkt  shdr;
+    uint32_t       num_properties;
+    uint32_t       property;
+    QuantizationV2 min_qp;
+    QuantizationV2 max_qp;
+    uint32_t       reserved[4];
+};
+
+struct SessionSetNoArgPropPkt {
+    SessionHdrPkt shdr;
+    uint32_t      num_properties;
+    uint32_t      property;
+};
+
+struct SessionEmptyBufferUncompressedPkt {
+    SessionHdrPkt shdr;
+    uint32_t      view_id;
+    uint32_t      time_stamp_hi;
+    uint32_t      time_stamp_lo;
+    uint32_t      flags;
+    uint32_t      mark_target;
+    uint32_t      mark_data;
+    uint32_t      alloc_len;
+    uint32_t      filled_len;
+    uint32_t      offset;
+    uint32_t      input_tag;
+    uint32_t      packet_buffer;
+    uint32_t      extradata_buffer;
+    uint32_t      data;
+};
+
 struct SessionSetInternalBufferPkt {
     SessionHdrPkt shdr;
     uint32_t      buffer_type;
@@ -494,6 +606,25 @@ struct MsgSessionEbdPkt {
     uint32_t      extradata_buffer;
 };
 
+struct MsgSessionFbdCompressedPkt {
+    SessionHdrPkt shdr;
+    uint32_t      time_stamp_hi;
+    uint32_t      time_stamp_lo;
+    uint32_t      error_type;
+    uint32_t      flags;
+    uint32_t      mark_target;
+    uint32_t      mark_data;
+    uint32_t      stats;
+    uint32_t      offset;
+    uint32_t      alloc_len;
+    uint32_t      filled_len;
+    uint32_t      input_tag;
+    uint32_t      output_tag;
+    uint32_t      picture_type;
+    uint32_t      packet_buffer;
+    uint32_t      extradata_buffer;
+};
+
 struct MsgSessionFbdUncompressedPkt {
     SessionHdrPkt shdr;
     uint32_t      stream_id;
@@ -527,6 +658,11 @@ static_assert(sizeof(SessionInitPkt) == 20U, "SessionInitPkt");
 static_assert(sizeof(SessionEmptyBufferCompressedPkt) == 60U, "ETB pkt");
 static_assert(sizeof(SessionFillBufferPkt) == 44U, "FTB pkt");
 static_assert(sizeof(BufferRequirements) == 32U, "BufferRequirements");
+static_assert(sizeof(SessionSetPlaneActualInfoPkt) == 44U, "PlaneActualInfo pkt");
+static_assert(sizeof(SessionSetQpRangeV2Pkt) == 84U, "QpRangeV2 pkt");
+static_assert(sizeof(SessionSetNoArgPropPkt) == 20U, "NoArgProp pkt");
+static_assert(sizeof(SessionEmptyBufferUncompressedPkt) == 64U, "Enc ETB pkt");
+static_assert(sizeof(MsgSessionFbdCompressedPkt) == 72U, "FBD compressed pkt");
 static_assert(sizeof(MsgSessionFbdUncompressedPkt) == 100U, "FBD uncompressed pkt");
 
 // ============================================================================
@@ -671,6 +807,50 @@ inline void BuildSessionEtbDecoder(SessionEmptyBufferCompressedPkt& p, uint32_t 
     p.flags         = flags;
     p.alloc_len     = allocLen;
     p.filled_len    = filledLen;
+    p.input_tag     = tag;
+    p.packet_buffer = iova;
+}
+inline void BuildSessionSetProp3(SessionSetProp3U32Pkt& p, uint32_t sid, uint32_t prop, uint32_t v0, uint32_t v1, uint32_t v2) noexcept {
+    p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;
+    p.num_properties = 1U; p.property = prop; p.val0 = v0; p.val1 = v1; p.val2 = v2;
+}
+inline void BuildSessionSetNoArgProp(SessionSetNoArgPropPkt& p, uint32_t sid, uint32_t prop) noexcept {
+    p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;
+    p.num_properties = 1U; p.property = prop;
+}
+inline void BuildSessionSetPlaneActualInfo(SessionSetPlaneActualInfoPkt& p, uint32_t sid, uint32_t bufType,
+                                           uint32_t stride, uint32_t alignedH) noexcept {
+    memset(&p, 0, sizeof(p));
+    p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;
+    p.num_properties = 1U; p.property = kPropParamUncompPlaneActualInfo;
+    p.buffer_type = bufType; p.num_planes = 2U;
+    p.plane[0] = { static_cast<int32_t>(stride), alignedH };
+    p.plane[1] = { static_cast<int32_t>(stride), alignedH >> 1 };
+}
+inline void BuildSessionSetQpRangeV2(SessionSetQpRangeV2Pkt& p, uint32_t sid, uint32_t minQp, uint32_t maxQp) noexcept {
+    memset(&p, 0, sizeof(p));
+    p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;
+    p.num_properties = 1U; p.property = kPropParamVencSessionQpRangeV2;
+    const uint32_t mn = minQp & 0xFFU;
+    const uint32_t mx = maxQp & 0xFFU;
+    p.min_qp.qp_packed = mn | (mn << 8) | (mn << 16);
+    p.min_qp.layer_id  = 0xFFU;
+    p.min_qp.enable    = 7U;
+    p.max_qp.qp_packed = mx | (mx << 8) | (mx << 16);
+    p.max_qp.layer_id  = 0xFFU;
+    p.max_qp.enable    = 7U;
+}
+inline void BuildSessionEtbEncoder(SessionEmptyBufferUncompressedPkt& p, uint32_t sid, uint32_t iova,
+                                   uint32_t allocLen, uint32_t filledLen, uint64_t tsUs, uint32_t flags, uint32_t tag) noexcept {
+    memset(&p, 0, sizeof(p));
+    p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionEmptyBuffer; p.shdr.session_id = sid;
+    p.view_id       = 0U;
+    p.time_stamp_hi = static_cast<uint32_t>(tsUs >> 32);
+    p.time_stamp_lo = static_cast<uint32_t>(tsUs & 0xFFFFFFFFULL);
+    p.flags         = flags;
+    p.alloc_len     = allocLen;
+    p.filled_len    = filledLen;
+    p.offset        = 0U;
     p.input_tag     = tag;
     p.packet_buffer = iova;
 }
@@ -1039,6 +1219,186 @@ inline void CalcVenusV6DecBufReqs(uint32_t codec, uint32_t width, uint32_t heigh
     push(kBufInternalScratch, scratchSz, 1U);
     push(kBufInternalScratch1, scratch1Sz, 1U);
     push(kBufInternalPersist1, persist1Sz, 1U);
+}
+
+// Exact Venus v6 (IRIS2_1 / SC7280 / SM7325) host-side encoder buffer requirements
+// from Linux drivers/media/platform/qcom/venus/hfi_plat_bufs_v6.c & helpers.c.
+inline uint32_t CalcEncInputFrameSize(uint32_t width, uint32_t height) noexcept {
+    const Nv12Geometry g = CalcNv12Linear(width, height);
+    return AlignUp(g.yPlaneBytes + g.uvPlaneBytes + 4096U + 8192U, 4096U);
+}
+
+inline uint32_t CalcEncOutputFrameSize(uint32_t width, uint32_t height, uint32_t rcType = kRateControlOff) noexcept {
+    constexpr uint32_t kNumMbs720p = 3600U;
+    constexpr uint32_t kNumMbs4k   = 36864U;
+    const uint32_t aw = AlignUp(width, 32U);
+    const uint32_t ah = AlignUp(height, 32U);
+    const uint32_t mbs = (AlignUp(ah, 16U) * AlignUp(aw, 16U)) / 256U;
+    uint32_t frameSize = width * height * 3U;
+    if (mbs < kNumMbs720p) frameSize <<= 1;
+    else if (mbs <= kNumMbs4k) frameSize >>= 2;
+    else frameSize >>= 3;
+    if (rcType == kRateControlOff || rcType == kRateControlCq) frameSize <<= 1;
+    frameSize = (frameSize * 5U) / 4U;
+    return AlignUp(frameSize, 4096U);
+}
+
+inline void CalcVenusV6EncBufReqs(uint32_t codec, uint32_t width, uint32_t height,
+                                  uint32_t workMode, uint32_t numBFrames, bool tenBit,
+                                  uint32_t numVppPipes, uint32_t rcType,
+                                  ParsedBufReqs& out) noexcept {
+    memset(&out, 0, sizeof(out));
+    constexpr uint32_t kDmaAlign     = 256U;
+    constexpr uint32_t kMaxColFrame  = 6U;
+    constexpr uint32_t kVppSgMaxRegs = 2048U;
+    constexpr uint32_t kMinEncBufs   = 4U;
+
+    const bool isH265 = (codec == kCodecHevc);
+    const uint32_t lcuSize = isH265 ? 32U : 16U;
+    const uint32_t pipes = (numVppPipes > 0U && numVppPipes <= 4U) ? numVppPipes : 1U;
+    const uint32_t numRef = (numBFrames > 0U) ? (numBFrames + 1U) : 1U;
+
+    // 1. SCRATCH (0x6)
+    const uint32_t awS = AlignUp(width, lcuSize);
+    const uint32_t ahS = AlignUp(height, lcuSize);
+    uint32_t bsSz = AlignUp(CalcEncOutputFrameSize(width, height, rcType), kDmaAlign);
+    uint32_t totalBins = 1U;
+    uint32_t bitbinSz = 0U;
+    if (workMode == 2U) {
+        totalBins = 3U;
+        bitbinSz = AlignUp((bsSz * 17U) / 10U, kDmaAlign);
+    } else {
+        totalBins = 1U;
+        bsSz = awS * ahS * 3U;
+        bitbinSz = AlignUp(bsSz, kDmaAlign);
+    }
+    uint32_t singlePipe = (pipes > 2U) ? (bitbinSz / 2U) : bitbinSz;
+    singlePipe = AlignUp(singlePipe, kDmaAlign);
+    const uint32_t saoBin = (64U * (((width + 32U) * (height + 32U)) >> 10)) + 384U;
+    singlePipe = AlignUp(saoBin + AlignUp(singlePipe, kDmaAlign), kDmaAlign);
+    const uint32_t scratchSz = AlignUp(singlePipe * pipes, kDmaAlign) * totalBins + 512U;
+
+    // 2. SCRATCH_1 (0x7)
+    const uint32_t wLcu = (width + lcuSize - 1U) / lcuSize;
+    const uint32_t hLcu = (height + lcuSize - 1U) / lcuSize;
+    const uint32_t frameNumLcu = wLcu * hLcu;
+    const uint32_t wCoded = wLcu * lcuSize;
+    const uint32_t hCoded = hLcu * lcuSize;
+    const uint32_t numLcuMb = (hCoded / lcuSize) * ((wCoded + lcuSize * 8U) / lcuSize);
+    const uint32_t sliceInfo = AlignUp(256U + (frameNumLcu << 4), kDmaAlign);
+    const uint32_t lineBufCtrl = AlignUp(wCoded, kDmaAlign);
+    const uint32_t lineBufCtrl2 = AlignUp(wCoded, kDmaAlign);
+    const uint32_t bitDepth = tenBit ? 10U : 8U;
+    const uint32_t lineBufData =
+        AlignUp(bitDepth * wCoded + 1024U, kDmaAlign) +
+        AlignUp((bitDepth * wCoded + 1024U) >> 1, kDmaAlign) * 2U;
+
+    uint32_t leftLineCtrl = isH265 ? (((hCoded + 32U) / 32U) * 4U * 16U)
+                                   : (((hCoded + 15U) / 16U) * 5U * 16U);
+    if (pipes > 1U) leftLineCtrl = AlignUp(leftLineCtrl + 512U, 512U) * pipes;
+    leftLineCtrl = AlignUp(leftLineCtrl, kDmaAlign);
+
+    const uint32_t pipeAlign = kDmaAlign << (pipes - 1U);
+    const uint32_t leftLineRecon =
+        (((tenBit ? 2U : 1U) * 2U * hCoded + kDmaAlign) + pipeAlign - 1U) & ~(pipeAlign - 1U);
+    const uint32_t topLineFe =
+        AlignUp(isH265 ? (64U * (wCoded >> 5)) : (kDmaAlign + 16U * (wCoded >> 4)), kDmaAlign);
+    const uint32_t leftLineFe =
+        (((kDmaAlign + 64U * (hCoded >> 4)) + pipeAlign - 1U) & ~(pipeAlign - 1U)) * pipes;
+    const uint32_t leftMetaY =
+        AlignUp(kDmaAlign + 64U * (hCoded / (8U * (tenBit ? 4U : 8U))), kDmaAlign) * pipes;
+    const uint32_t leftMetaUv =
+        AlignUp(kDmaAlign + 64U * (hCoded / (4U * (tenBit ? 4U : 8U))), kDmaAlign) * pipes;
+    const uint32_t lineReconPix = AlignUp((tenBit ? 3U : 2U) * wCoded, kDmaAlign);
+    const uint32_t sliceCmd = AlignUp(20480U, kDmaAlign);
+    const uint32_t spsPps = 2048U + 4096U;
+    uint32_t colMv = isH265 ? (16U * ((frameNumLcu << 2) + 32U))
+                            : (3U * 16U * (frameNumLcu + 32U));
+    colMv = AlignUp(colMv, kDmaAlign) * (numRef + 1U);
+
+    // Yupik msm_vidc_buffer_calculations.c uses 16x16 MBs here, even for HEVC.
+    // The v6 upstream LCU count underallocates this component for 32x32 CTUs.
+    uint32_t colRc = ((DivRoundUp(width, 16U) + 7U) >> 3) * 16U * 2U * DivRoundUp(height, 16U);
+    if (pipes > 1U) colRc = AlignUp(colRc, kDmaAlign) * pipes;
+    colRc = AlignUp(colRc, kDmaAlign) * kMaxColFrame;
+
+    uint32_t frameRc = isH265
+        ? (256U + 16U * (14U + (((hCoded >> 5) + 7U) >> 3)))
+        : (256U + 16U * (14U + (((hCoded >> 4) + 7U) >> 3)));
+    frameRc *= 6U;
+    if (pipes > 1U) frameRc = AlignUp(frameRc, kDmaAlign) * pipes;
+    frameRc = AlignUp(frameRc, 512U) * kMaxColFrame;
+
+    const uint32_t lcuBitCnt = AlignUp(256U + 4U * frameNumLcu, kDmaAlign);
+    const uint32_t lcuBitmap = AlignUp(256U + (frameNumLcu >> 3), kDmaAlign);
+    const uint32_t lineSde = AlignUp(256U + 16U * (wCoded >> 4), kDmaAlign);
+    uint32_t seStats = 0U;
+    if (wCoded * hCoded > 4096U * 2160U) seStats = 0U;
+    else if (wCoded * hCoded > 1920U * 1088U) seStats = 40U * 4U * frameNumLcu + 512U;
+    else seStats = 1024U * frameNumLcu + 512U;
+    seStats = AlignUp(seStats, kDmaAlign) * 2U;
+
+    const uint32_t bseSliceCmd = (((8192U << 2) + 7U) & ~7U) * 6U;
+    const uint32_t bseReg = (((512U << 3) + 7U) & ~7U) * 4U;
+    const uint32_t vppReg = (((kVppSgMaxRegs << 3) + 31U) & ~31U) * 10U;
+    const uint32_t lambdaLut = 256U * 11U;
+    const uint32_t overrideBuf = AlignUp(16U * ((numLcuMb + 7U) >> 3), kDmaAlign) * 2U;
+    const uint32_t irBuf = (((frameNumLcu << 1) + 7U) & ~7U) * 3U;
+    const uint32_t vpss1 = (((8192U >> 2) << 5) * pipes) + 64U;
+    const uint32_t maxDim = (wCoded > hCoded) ? wCoded : hCoded;
+    const uint32_t vpssLb = (((((maxDim + 3U) >> 2) << 5) + 256U) * 16U) + vpss1;
+    const uint32_t topFeSao = AlignUp(16U * (wCoded >> 5), kDmaAlign);
+
+    const uint32_t scratch1Sz =
+        lineBufCtrl + lineBufData + lineBufCtrl2 + leftLineCtrl +
+        vpssLb + colMv + topLineFe + leftLineFe + lineReconPix +
+        leftLineRecon + leftMetaY + leftMetaUv +
+        colRc + frameRc + lcuBitCnt + lcuBitmap + lineSde +
+        topFeSao + overrideBuf + bseReg + vppReg + spsPps +
+        sliceCmd + bseSliceCmd + irBuf + sliceInfo + lambdaLut +
+        seStats + 1024U;
+
+    // 3. SCRATCH_2 (0x8) - reconstructed reference UBWC frames
+    uint32_t scratch2Sz = 0U;
+    if (!tenBit) {
+        const uint32_t ah2 = AlignUp(height, 32U);
+        const uint32_t ch2 = AlignUp(height >> 1, 32U);
+        const uint32_t aw2 = AlignUp(width, 128U);
+        const uint32_t metaStride = AlignUp(DivRoundUp(width, 32U), 64U);
+        const uint32_t metaHeight = AlignUp(DivRoundUp(height, 8U), 16U);
+        const uint32_t metaY = AlignUp(metaStride * metaHeight, 4096U);
+        const uint32_t metaC = metaY;
+        scratch2Sz = (((ah2 + ch2) * aw2 + metaY + metaC) * (numRef + 3U)) + 4096U;
+    } else {
+        const uint32_t refBufH = AlignUp(height, 32U);
+        const uint32_t refLumaStride = DivRoundUp(width, 192U) * 192U;
+        const uint32_t refStride = AlignUp(4U * (refLumaStride / 3U), 128U);
+        const uint32_t lumaSz = AlignUp(refBufH * refStride, 4096U);
+        const uint32_t chromaSz = AlignUp(refStride * AlignUp((height + 1U) >> 1, 32U), 4096U);
+        const uint32_t metaStride = AlignUp(DivRoundUp(width, 48U), 64U);
+        const uint32_t metaHeight = AlignUp(DivRoundUp(height, 4U), 16U);
+        const uint32_t metaY = AlignUp(metaStride * metaHeight, 4096U);
+        scratch2Sz = ((lumaSz + chromaSz + metaY + metaY) * (numRef + 3U)) + 4096U;
+    }
+
+    auto push = [&](uint32_t type, uint32_t sz, uint32_t cnt) noexcept {
+        if (sz == 0U || out.count >= 10U) return;
+        BufferRequirements& br = out.items[out.count++];
+        br.type         = type;
+        br.size         = sz;
+        br.count_min    = cnt;
+        br.count_actual = 1U;
+        br.hold_count   = 1U;
+        br.contiguous   = 1U;
+        br.alignment    = kDmaAlign;
+    };
+
+    push(kBufInput, CalcEncInputFrameSize(width, height), kMinEncBufs);
+    push(kBufOutput, CalcEncOutputFrameSize(width, height, rcType), kMinEncBufs);
+    push(kBufInternalScratch, scratchSz, 1U);
+    push(kBufInternalScratch1, scratch1Sz, 1U);
+    push(kBufInternalScratch2, scratch2Sz, 1U);
+    push(kBufInternalPersist, kIris2EncPersistSize, 1U);
 }
 
 inline bool ParseSessionBufferReqs(const uint8_t* pkt, uint32_t pktBytes, ParsedBufReqs& out) noexcept {

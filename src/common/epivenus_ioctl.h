@@ -53,6 +53,21 @@ static const GUID GUID_DEVINTERFACE_EPIVENUS =
 #define IOCTL_EPIVENUS_DEC_CLOSE \
     CTL_CODE(FILE_DEVICE_EPIVENUS, 0x814U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
+// Stage 3B Hardware Encode Session IOCTLs (additive; preserves 100% ABI v5 decode compatibility)
+#define IOCTL_EPIVENUS_ENC_OPEN \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x820U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Header (EPIVENUS_ENC_SUBMIT_IN) in input buffer; raw linear NV12 frame in output/direct MDL buffer.
+#define IOCTL_EPIVENUS_ENC_SUBMIT \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x821U, METHOD_IN_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Header (EPIVENUS_ENC_DEQUEUE_OUT) + Annex-B bitstream in output/direct MDL buffer.
+#define IOCTL_EPIVENUS_ENC_DEQUEUE \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x822U, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_ENC_CLOSE \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x823U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
 // Codec IDs (matching Qualcomm HFI_VIDEO_CODEC_*)
 #define EPIVENUS_CODEC_H264          0x00000002U
 #define EPIVENUS_CODEC_MPEG2         0x00000010U
@@ -86,6 +101,23 @@ static const GUID GUID_DEVINTERFACE_EPIVENUS =
 #define EPIVENUS_CAP_CACHED_OPB    0x00000002U
 #define EPIVENUS_CAP_DIRECT_DEQ    0x00000004U
 #define EPIVENUS_CAP_USER_TAG      0x00000008U
+#define EPIVENUS_CAP_MULTI_SESSION 0x00000010U
+#define EPIVENUS_CAP_ENCODE        0x00000020U
+
+// Optional EPIVENUS_ENC_OPEN_IN.flags bits (in addition to EPIVENUS_FORCE_OPP / EPIVENUS_LINUX_DEBUG)
+#define EPIVENUS_ENC_FLAG_CBR           0x00000001U
+#define EPIVENUS_ENC_FLAG_NO_INLINE_HDR 0x00000002U
+#define EPIVENUS_ENC_FLAG_WORK_MODE_1   0x00000004U
+#define EPIVENUS_ENC_FLAG_NO_REQ_SYNC   0x00000008U
+#define EPIVENUS_ENC_STOP_SHIFT         4U
+#define EPIVENUS_ENC_STOP_MASK          0x00000070U
+#define EPIVENUS_ENC_STOP_FULL          0U
+#define EPIVENUS_ENC_STOP_INIT          1U
+#define EPIVENUS_ENC_STOP_PROPS         2U
+#define EPIVENUS_ENC_STOP_INTBUFS       3U
+#define EPIVENUS_ENC_STOP_LOAD          4U
+#define EPIVENUS_ENC_STOP_START         5U
+#define EPIVENUS_ENC_STOP_FTB           6U
 // Probe request flags
 #define EPIVENUS_PROBE_CLOCKS_ONLY   0x00000001U
 #define EPIVENUS_PROBE_SMMU_ONLY     0x00000002U
@@ -147,6 +179,14 @@ enum EpiVenusStep : uint32_t {
     EPIVENUS_STEP_DEC_FTB       = 36,
     EPIVENUS_STEP_DEC_FLUSH     = 37,
     EPIVENUS_STEP_DEC_STOP      = 38,
+    EPIVENUS_STEP_ENC_INIT      = 39,
+    EPIVENUS_STEP_ENC_PROPS     = 40,
+    EPIVENUS_STEP_ENC_INTBUFS   = 41,
+    EPIVENUS_STEP_ENC_LOAD_RES  = 42,
+    EPIVENUS_STEP_ENC_START     = 43,
+    EPIVENUS_STEP_ENC_ETB       = 44,
+    EPIVENUS_STEP_ENC_FTB       = 45,
+    EPIVENUS_STEP_ENC_STOP      = 46,
 };
 
 #pragma pack(push, 8)
@@ -322,5 +362,63 @@ struct EPIVENUS_DEC_DEQUEUE_OUT {
 struct EPIVENUS_DEC_SESSION_ID_IN {
     uint32_t sessionId;
     uint32_t flags;
+};
+
+struct EPIVENUS_ENC_OPEN_IN {
+    uint32_t abiVersion;
+    uint32_t codec;       // EPIVENUS_CODEC_H264 / EPIVENUS_CODEC_HEVC
+    uint32_t width;       // Visible width (even, 128..4096)
+    uint32_t height;      // Visible height (even, 96..2176)
+    uint32_t fps;         // Target fps (0 -> 30)
+    uint32_t bitrate;     // Target bps (0 -> 4000000)
+    uint32_t gopLength;   // Intra period in frames (0 -> 30)
+    uint32_t oppIndex;    // 0 or 1; 2..4 require EPIVENUS_FORCE_OPP
+    uint32_t flags;       // EPIVENUS_ENC_FLAG_* | EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG
+    uint32_t reserved;
+};
+
+struct EPIVENUS_ENC_OPEN_OUT {
+    uint32_t sessionId;
+    uint32_t ntStatus;
+    uint32_t rawError;
+    uint32_t failStep;
+    uint32_t width;
+    uint32_t height;
+    uint32_t yStride;
+    uint32_t yScanlines;
+    uint32_t inputBufSize;
+    uint32_t outputBufSize;
+    uint32_t flags;
+    uint32_t abiVersion;
+    uint32_t encCodecMask;
+    uint32_t reserved;
+};
+
+struct EPIVENUS_ENC_SUBMIT_IN {
+    uint32_t sessionId;
+    uint32_t flags;       // EPIVENUS_FRAME_EOS / EPIVENUS_FRAME_KEYFRAME
+    uint64_t timestampUs;
+    uint32_t dataBytes;   // Tight linear NV12 bytes in the METHOD_IN_DIRECT buffer (0 for pure EOS)
+    uint32_t timeoutMs;   // Wait budget for EBD (default 1500 ms)
+    uint64_t userTag;     // Opaque 64-bit caller tag echoed on dequeued packet
+};
+
+struct EPIVENUS_ENC_DEQUEUE_IN {
+    uint32_t sessionId;
+    uint32_t timeoutMs;
+};
+
+struct EPIVENUS_ENC_DEQUEUE_OUT {
+    uint32_t ntStatus;
+    uint32_t rawError;
+    uint32_t hasPacket;
+    uint32_t eosReached;
+    uint64_t timestampUs;
+    uint32_t flags;        // EPIVENUS_FRAME_KEYFRAME / EOS / CODECCONFIG / DATACORRUPT
+    uint32_t pictureType;  // HFI_PICTURE_* (I=1, P=2, B=4, IDR=8)
+    uint32_t payloadBytes; // Annex-B bytes immediately following this header
+    uint32_t readyRemaining;
+    uint64_t userTag;
+    // Followed by uint8_t bitstream[payloadBytes]
 };
 #pragma pack(pop)

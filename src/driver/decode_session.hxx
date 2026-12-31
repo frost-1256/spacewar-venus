@@ -94,6 +94,8 @@ struct DecodeSession {
     bool     optionalPropRejected = false;
     uint32_t optionalPropError    = 0U;
     uint32_t initialReconfigWaits = 0U;
+    bool     pendingSeqChange     = false;
+    ParsedSeqChange pendingSc{};
     uint64_t nextFwToken          = 1ULL;
     uint32_t tagWritePos          = 0U;
     InputTagEntry tagTable[kMaxTagEntries]{};

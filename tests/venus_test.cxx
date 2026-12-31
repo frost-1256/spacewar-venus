@@ -12,6 +12,8 @@
 #include "../src/common/frame_split.hxx"
 #define EPIVENUS_HOST_TEST
 #include "../src/driver/decode_session.hxx"
+#include "../src/driver/encode_session.hxx"
+#include "../src/driver/session_mgr.hxx"
 #include <map>
 #include <fstream>
 
@@ -736,8 +738,315 @@ static void TestMediaCore() {
     CHECK(SelectExtradataBlob({},{}).empty());
 }
 
+static void TestEncArpAndFirstFrame() {
+    using namespace epi::venus::drv;
+    CHECK(sizeof(EPIVENUS_DIAG_OUT) == 720U);
+    CHECK(sizeof(EPIVENUS_ENC_SUBMIT_IN) == 32U && offsetof(EPIVENUS_ENC_SUBMIT_IN, dataBytes) == 16U);
+    CHECK(kCpNpVcmFlag == 0x40U && kVenusCpNonPixStart + kVenusCpNonPixSize == kVenusIovaBase);
+    constexpr uint32_t reserved = 0x34000U;
+    CHECK(ValidCpNpRange(0x01000000U, reserved) && !ValidCb10Range(0x01000000U, reserved));
+    CHECK(ValidCpNpRange(kVenusIovaBase - reserved, reserved));
+    CHECK(!ValidCpNpRange(kVenusIovaBase - reserved + 4096U, reserved));
+    CHECK(!ValidCpNpRange(kVenusIovaBase, reserved) && !ValidCpNpRange(UINT64_MAX, reserved));
+    CHECK(!ValidCpNpRange(0x00FFF000U, reserved) && !ValidCpNpRange(0x01000001U, reserved));
+    CHECK(!ValidCpNpRange(0x01000000U, 0U) && !ValidCpNpRange(0x01000000U, 1U));
+
+    ArpAssignment d{};
+    VenusSmcCall smc{};
+    for (bool reclaim : {false, true}) {
+        CHECK(BuildArpAssignment(0x90000000U, reserved, 0xA0000000U, reclaim, d, smc));
+        CHECK(d.address == 0x90000000U && d.bytes == reserved);
+        CHECK(d.source == (reclaim ? 11U : 3U) && d.destination == (reclaim ? 3U : 11U));
+        CHECK(d.permissions == (reclaim ? 7U : 6U) && !d.context && !d.contextSize && !d.reserved);
+        CHECK(smc.smc_id == 0x02000C16U && smc.param_id == 0x1117U);
+        CHECK(smc.args[0] == 0xA0000000U && smc.args[1] == 16U);
+        CHECK(smc.args[2] == 0xA0000040U && smc.args[3] == 4U);
+        CHECK(smc.args[4] == 0xA0000080U && smc.args[5] == 24U && !smc.args[6]);
+        CHECK(ArpTransitionAllowed(!reclaim, reclaim, reclaim));
+        CHECK(!ArpTransitionAllowed(reclaim, reclaim, reclaim));
+        CHECK(!ArpTransitionAllowed(!reclaim, !reclaim, reclaim));
+    }
+    CHECK(!BuildArpAssignment(0xFFFFF000U, reserved, 0x1000U, false, d, smc));
+    CHECK(!BuildArpAssignment(0x1000U, reserved, 0x2000U, false, d, smc));
+    CHECK(!BuildArpAssignment(0x1001U, reserved, 0x80000U, false, d, smc));
+    CHECK(!BuildArpAssignment(0x1000U, reserved, 0x100000000ULL, false, d, smc));
+    CHECK(!smc.smc_id && !d.address);
+    CHECK(!CanReleaseSessionMappings(true, false));
+    CHECK(CanReleaseSessionMappings(false, false) && CanReleaseSessionMappings(true, true));
+
+    SessionSetInternalBufferPkt arp{};
+    BuildSessionSetInternalBuf(arp, 17, kBufInternalPersist, kIris2EncPersistSize, 0x01000000);
+    Wire(arp, {36,0x11002,17,4,204800,0,204800,1,0x01000000});
+    SessionSetProp1U32Pkt route{};
+    BuildSessionSetProp1(route, 17, kPropParamWorkRoute, kActiveSocProfile.numVppPipes);
+    Wire(route, {24,0x11001,17,1,0x1017,1});
+    SessionFillBufferPkt ftb{};
+    BuildSessionFtb(ftb, 17, kBufOutput, 0x27000000, 1769472, 0);
+    Wire(ftb, {44,0x211005,17,0,0,1769472,0,0,0x27000000,0,0});
+    std::vector<uint8_t> src(1382401, 0x33), dst(1425408, 0xAA);
+    src[921601] = 0x44;
+    CHECK(!PackTightNv12ToAligned(src.data()+1, 1382400, 1280, 720, dst.data(), 1413119));
+    CHECK(dst[0] == 0xAA);
+    CHECK(PackTightNv12ToAligned(src.data()+1, 1382400, 1280, 720, dst.data(), 1425408) == 1413120);
+    CHECK(dst[942079] == 0x33 && dst[942080] == 0x44 && dst[1413119] == 0x33 && dst[1413120] == 0xAA);
+    SessionEmptyBufferUncompressedPkt etb{};
+    BuildSessionEtbEncoder(etb, 17, 0x26000000, 1425408, 1413120, 1, 0, 1);
+    Wire(etb, {64,0x211004,17,0,0,1,0,0,0,1425408,1413120,0,1,0x26000000,0,0});
+
+    EncodeSession e{};
+    CHECK(!EncHasQueuedBuffers(e) && RecycleEncOutput(e, 0));
+    e.outputQueued[3] = true;
+    CHECK(EncHasQueuedBuffers(e) && !RecycleEncOutput(e, kBufFlagEos));
+    e.closing = true;
+    CHECK(!RecycleEncOutput(e, 0));
+    e.outputQueued[3] = false;
+    e.inputQueued[1] = true;
+    CHECK(EncHasQueuedBuffers(e));
+    e.closing = false;
+    e.inputCount = 2;
+    e.lastInputTag = 9;
+    e.inputMaps[1].Iova = 0x26000000;
+    MsgSessionEbdPkt ebd{};
+    ebd.packet_buffer = e.inputMaps[1].Iova;
+    ebd.input_tag = 8;
+    HandleEncEbd(e, ebd);
+    CHECK(e.inputQueued[1] && !e.ebdReceived);
+    ebd.input_tag = 9;
+    ebd.packet_buffer += 4096;
+    HandleEncEbd(e, ebd);
+    CHECK(e.inputQueued[1] && !e.ebdReceived);
+    ebd.packet_buffer = e.inputMaps[1].Iova;
+    HandleEncEbd(e, ebd);
+    CHECK(!EncHasQueuedBuffers(e) && e.ebdReceived);
+    SessionFlushPkt flush{};
+    BuildSessionFlush(flush, 17, kFlushAll);
+    Wire(flush, {16,0x211008,17,0x1000004});
+}
+
+static void TestStage3MultiSessionAndEncode() {
+    using namespace epi::venus::drv;
+
+    // 1. ABI v5 backward compatibility + Stage 3A/3B additive IOCTLs (static_asserts + runtime checks)
+    static_assert(EPIVENUS_ABI_VERSION == 5U, "ABI v5 must remain unchanged");
+    static_assert(sizeof(EPIVENUS_INFO_OUT) == 72U, "EPIVENUS_INFO_OUT size must stay 72 B");
+    static_assert(sizeof(EPIVENUS_DEC_OPEN_OUT) == 72U, "EPIVENUS_DEC_OPEN_OUT size");
+    static_assert(sizeof(EPIVENUS_DEC_SUBMIT_IN) == 32U, "EPIVENUS_DEC_SUBMIT_IN size");
+    static_assert(sizeof(EPIVENUS_DEC_DEQUEUE_OUT) == 80U, "EPIVENUS_DEC_DEQUEUE_OUT size");
+    static_assert(sizeof(EPIVENUS_ENC_OPEN_IN) == 40U, "EPIVENUS_ENC_OPEN_IN size");
+    static_assert(sizeof(EPIVENUS_ENC_OPEN_OUT) == 56U, "EPIVENUS_ENC_OPEN_OUT size");
+    static_assert(sizeof(EPIVENUS_ENC_SUBMIT_IN) == 32U, "EPIVENUS_ENC_SUBMIT_IN size");
+    static_assert(sizeof(EPIVENUS_ENC_DEQUEUE_IN) == 8U, "EPIVENUS_ENC_DEQUEUE_IN size");
+    static_assert(sizeof(EPIVENUS_ENC_DEQUEUE_OUT) == 48U, "EPIVENUS_ENC_DEQUEUE_OUT size");
+
+    CHECK((IOCTL_EPIVENUS_ENC_OPEN & 3U) == METHOD_BUFFERED);
+    CHECK((IOCTL_EPIVENUS_ENC_SUBMIT & 3U) == METHOD_IN_DIRECT);
+    CHECK((IOCTL_EPIVENUS_ENC_DEQUEUE & 3U) == METHOD_OUT_DIRECT);
+    CHECK((IOCTL_EPIVENUS_ENC_CLOSE & 3U) == METHOD_BUFFERED);
+    CHECK(((IOCTL_EPIVENUS_ENC_OPEN >> 2) & 0xFFFU) == 0x820U);
+    CHECK(((IOCTL_EPIVENUS_ENC_SUBMIT >> 2) & 0xFFFU) == 0x821U);
+    CHECK(((IOCTL_EPIVENUS_ENC_DEQUEUE >> 2) & 0xFFFU) == 0x822U);
+    CHECK(((IOCTL_EPIVENUS_ENC_CLOSE >> 2) & 0xFFFU) == 0x823U);
+    CHECK((EPIVENUS_CAP_MULTI_SESSION & EPIVENUS_CAP_ENCODE) == 0U);
+    CHECK((EPIVENUS_CAP_MULTI_SESSION & 0x0FU) == 0U);
+    CHECK((EPIVENUS_CAP_ENCODE & 0x0FU) == 0U);
+    CHECK(EPIVENUS_STEP_DEC_STOP == 38U && EPIVENUS_STEP_ENC_INIT == 39U && EPIVENUS_STEP_ENC_STOP == 46U);
+    CHECK(EPIVENUS_ABI_VERSION == 5U);
+    CHECK(EPIVENUS_ENC_FLAG_WORK_MODE_1 == 0x00000004U);
+    CHECK(EPIVENUS_ENC_FLAG_NO_REQ_SYNC == 0x00000008U);
+    CHECK(EPIVENUS_ENC_STOP_SHIFT == 4U && EPIVENUS_ENC_STOP_MASK == 0x00000070U);
+    const uint32_t encKnownBits = EPIVENUS_ENC_FLAG_CBR | EPIVENUS_ENC_FLAG_NO_INLINE_HDR |
+                                  EPIVENUS_ENC_FLAG_WORK_MODE_1 | EPIVENUS_ENC_FLAG_NO_REQ_SYNC |
+                                  EPIVENUS_ENC_STOP_MASK | EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG;
+    CHECK((EPIVENUS_ENC_FLAG_CBR & EPIVENUS_ENC_FLAG_NO_INLINE_HDR) == 0U);
+    CHECK(((EPIVENUS_ENC_FLAG_CBR | EPIVENUS_ENC_FLAG_NO_INLINE_HDR) & EPIVENUS_ENC_FLAG_WORK_MODE_1) == 0U);
+    CHECK(((EPIVENUS_ENC_FLAG_CBR | EPIVENUS_ENC_FLAG_NO_INLINE_HDR | EPIVENUS_ENC_FLAG_WORK_MODE_1) & EPIVENUS_ENC_FLAG_NO_REQ_SYNC) == 0U);
+    CHECK(((EPIVENUS_ENC_FLAG_CBR | EPIVENUS_ENC_FLAG_NO_INLINE_HDR | EPIVENUS_ENC_FLAG_WORK_MODE_1 | EPIVENUS_ENC_FLAG_NO_REQ_SYNC) & EPIVENUS_ENC_STOP_MASK) == 0U);
+    CHECK(((EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG) & (EPIVENUS_ENC_STOP_MASK | EPIVENUS_ENC_FLAG_WORK_MODE_1 | EPIVENUS_ENC_FLAG_NO_REQ_SYNC)) == 0U);
+    CHECK((encKnownBits & 0x0000007FU) == 0x0000007FU);
+    const uint32_t stopVals[] = {
+        EPIVENUS_ENC_STOP_FULL, EPIVENUS_ENC_STOP_INIT, EPIVENUS_ENC_STOP_PROPS,
+        EPIVENUS_ENC_STOP_INTBUFS, EPIVENUS_ENC_STOP_LOAD, EPIVENUS_ENC_STOP_START,
+        EPIVENUS_ENC_STOP_FTB
+    };
+    for (uint32_t i = 0U; i < 7U; ++i) {
+        CHECK(stopVals[i] == i);
+        const uint32_t f = EPIVENUS_ENC_FLAG_CBR | EPIVENUS_ENC_FLAG_WORK_MODE_1 |
+                           EPIVENUS_ENC_FLAG_NO_REQ_SYNC | (stopVals[i] << EPIVENUS_ENC_STOP_SHIFT);
+        CHECK(((f & EPIVENUS_ENC_STOP_MASK) >> EPIVENUS_ENC_STOP_SHIFT) == stopVals[i]);
+        CHECK((f & EPIVENUS_ENC_FLAG_WORK_MODE_1) != 0U);
+        CHECK((f & EPIVENUS_ENC_FLAG_NO_REQ_SYNC) != 0U);
+    }
+
+    // 2. Multi-session slot allocation, unique IDs (1..0xFFFF), owner isolation, selective close, refcount & zombies
+    SessionTable tbl{};
+    ResetSessionTable(tbl);
+    int ownerA = 1, ownerB = 2, ownerC = 3;
+    SessionSlot* s0 = AllocSessionSlot(tbl, &ownerA, false);
+    SessionSlot* s1 = AllocSessionSlot(tbl, &ownerA, true);
+    SessionSlot* s2 = AllocSessionSlot(tbl, &ownerB, false);
+    SessionSlot* s3 = AllocSessionSlot(tbl, &ownerC, false);
+    CHECK(s0 && s1 && s2 && s3);
+    CHECK(AllocSessionSlot(tbl, &ownerC, false) == nullptr); // kMaxSessions == 4 enforced
+    CHECK(LiveSessionCount(tbl) == 4U && OccupiedSlotCount(tbl) == 4U);
+    CHECK(s0->sessionId >= 1U && s0->sessionId <= 0xFFFFU);
+    CHECK(s0->sessionId != s1->sessionId && s1->sessionId != s2->sessionId && s2->sessionId != s3->sessionId);
+
+    // Owner and encode/decode type verification
+    CHECK(FindOwnedSlot(tbl, s0->sessionId, &ownerA, false) == s0);
+    CHECK(FindOwnedSlot(tbl, s0->sessionId, &ownerB, false) == nullptr); // Wrong owner
+    CHECK(FindOwnedSlot(tbl, s0->sessionId, &ownerA, true) == nullptr);  // Wrong domain
+    CHECK(FindOwnedSlot(tbl, s1->sessionId, &ownerA, true) == s1);
+
+    // EvtFileClose on ownerA closes s0 & s1 ONLY; s2 & s3 remain alive!
+    uint32_t closedIds[4]{};
+    uint32_t closedCnt = 0U;
+    CHECK(CloseSessionsForOwner(tbl, &ownerA, [&](SessionSlot& s) {
+        closedIds[closedCnt++] = s.sessionId;
+        ReleaseSlotRecord(s);
+    }));
+    CHECK(closedCnt == 2U && LiveSessionCount(tbl) == 2U);
+    CHECK(FindOwnedSlot(tbl, s2->sessionId, &ownerB, false) == s2);
+    CHECK(FindOwnedSlot(tbl, s3->sessionId, &ownerC, false) == s3);
+    // Closing an owner with no sessions returns false
+    CHECK(!CloseSessionsForOwner(tbl, &ownerA, [&](SessionSlot&) { CHECK(false); }));
+
+    // Zombie slot drops live count (so core can shut down) while staying occupied until PAS shutdown
+    MarkSlotZombie(*s2);
+    CHECK(LiveSessionCount(tbl) == 1U && OccupiedSlotCount(tbl) == 2U);
+    CHECK(FindOwnedSlot(tbl, s2->sessionId, &ownerB, false) == nullptr);
+
+    // BroadcastSysError hits remaining live slots only
+    BroadcastSysError(tbl, 0xDEADU);
+    CHECK(tbl.sysError && s3->dec.sessionError && s3->dec.lastError == 0xDEADU);
+    ReleaseSlotRecord(*s2);
+    ReleaseSlotRecord(*s3);
+    CHECK(LiveSessionCount(tbl) == 0U && OccupiedSlotCount(tbl) == 0U);
+
+    // Wrap session ID past 0xFFFF without producing 0 or colliding
+    tbl.nextSessionId = 0xFFFEU;
+    SessionSlot* w0 = AllocSessionSlot(tbl, &ownerA, false);
+    SessionSlot* w1 = AllocSessionSlot(tbl, &ownerB, false);
+    SessionSlot* w2 = AllocSessionSlot(tbl, &ownerC, false);
+    CHECK(w0->sessionId == 0xFFFFU && w1->sessionId == 1U && w2->sessionId == 2U);
+
+    // 3. Encoder HFI v6 packet wire layouts (exact match to Linux hfi_cmds.c / hfi_msgs.h)
+    SessionInitPkt eInit{};
+    BuildSessionInit(eInit, 17U, kSessionTypeEnc, kCodecH264);
+    Wire(eInit, {20, 0x10007, 17, 1, 2});
+
+    SessionSetPlaneActualInfoPkt pa{};
+    BuildSessionSetPlaneActualInfo(pa, 17U, kBufInput, 1280U, 736U);
+    Wire(pa, {44, 0x11001, 17, 1, 0x1002, 1, 2, 1280, 736, 1280, 368});
+
+    SessionSetNoArgPropPkt syncReq{};
+    BuildSessionSetNoArgProp(syncReq, 17U, kPropConfigVencRequestSyncFrame);
+    Wire(syncReq, {20, 0x11001, 17, 1, 0x2006004});
+
+    SessionSetQpRangeV2Pkt qp{};
+    BuildSessionSetQpRangeV2(qp, 17U, 10U, 51U);
+    CHECK(qp.shdr.hdr.size == 84U && qp.property == 0x2005009U);
+    CHECK(qp.min_qp.qp_packed == 0x0A0A0AU && qp.min_qp.layer_id == 0xFFU && qp.min_qp.enable == 7U);
+    CHECK(qp.max_qp.qp_packed == 0x333333U && qp.max_qp.layer_id == 0xFFU && qp.max_qp.enable == 7U);
+
+    SessionEmptyBufferUncompressedPkt eEtb{};
+    BuildSessionEtbEncoder(eEtb, 17U, 0x26000000U, 1425408U, 1413120U, 0x100000002ULL, kBufFlagSyncFrame, 99U);
+    Wire(eEtb, {64, 0x211004, 17, 0, 1, 2, 0x20, 0, 0, 1425408, 1413120, 0, 99, 0x26000000, 0, 0});
+
+    MsgSessionFbdCompressedPkt fbdC{};
+    CHECK(sizeof(fbdC) == 72U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, error_type) == 20U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, offset) == 40U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, filled_len) == 48U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, output_tag) == 56U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, picture_type) == 60U);
+    CHECK(offsetof(MsgSessionFbdCompressedPkt, packet_buffer) == 64U);
+
+    // 4. Encoder CalcVenusV6EncBufReqs golden values (Linux v6 + Yupik MB-based colRC, 1 VPP pipe, work_mode=2, 0 B-frames)
+    struct EncGolden { uint32_t codec, w, h, inSz, outSz, s, s1, s2, p; };
+    const EncGolden encRows[] = {
+        { kCodecH264, 1280U,  736U, 1425408U, 1769472U,  9215744U,  8802176U,  5804032U, 204800U },
+        { kCodecHevc, 1280U,  736U, 1425408U, 1769472U,  9215744U,  2827216U,  5804032U, 204800U },
+        { kCodecH264, 1920U, 1088U, 3145728U, 3919872U, 20403968U, 18755200U, 12636160U, 204800U },
+        { kCodecHevc, 1920U, 1088U, 3145728U, 3919872U, 20403968U,  5507344U, 12636160U, 204800U },
+    };
+    for (const auto& g : encRows) {
+        ParsedBufReqs reqs{};
+        CalcVenusV6EncBufReqs(g.codec, g.w, g.h, 2U, 0U, false, 1U, kRateControlOff, reqs);
+        CHECK(reqs.count == 6U);
+        CHECK(reqs.items[0].type == kBufInput            && reqs.items[0].size == g.inSz && reqs.items[0].count_min == 4U);
+        CHECK(reqs.items[1].type == kBufOutput           && reqs.items[1].size == g.outSz && reqs.items[1].count_min == 4U);
+        CHECK(reqs.items[2].type == kBufInternalScratch  && reqs.items[2].size == g.s);
+        CHECK(reqs.items[3].type == kBufInternalScratch1 && reqs.items[3].size == g.s1);
+        CHECK(reqs.items[4].type == kBufInternalScratch2 && reqs.items[4].size == g.s2);
+        CHECK(reqs.items[5].type == kBufInternalPersist  && reqs.items[5].size == g.p);
+    }
+    // work_mode=1 (STAGE_1) reduces SCRATCH size (1 bin vs 3 bins in work_mode=2) while keeping other buffers identical.
+    for (uint32_t codec : { kCodecH264, kCodecHevc }) {
+        ParsedBufReqs reqs1{};
+        CalcVenusV6EncBufReqs(codec, 1280U, 736U, 1U, 0U, false, 1U, kRateControlOff, reqs1);
+        CHECK(reqs1.count == 6U);
+        CHECK(reqs1.items[0].type == kBufInput            && reqs1.items[0].size == 1425408U);
+        CHECK(reqs1.items[1].type == kBufOutput           && reqs1.items[1].size == 1769472U);
+        CHECK(reqs1.items[2].type == kBufInternalScratch  && reqs1.items[2].size == 2890240U);
+        CHECK(reqs1.items[3].type == kBufInternalScratch1 && reqs1.items[3].size == (codec == kCodecH264 ? 8802176U : 2827216U));
+        CHECK(reqs1.items[4].type == kBufInternalScratch2 && reqs1.items[4].size == 5804032U);
+        CHECK(reqs1.items[5].type == kBufInternalPersist  && reqs1.items[5].size == 204800U);
+    }
+
+    // 5. Encoder PackTightNv12ToAligned (unaligned 320x180 -> 384x192 edge-replicated)
+    const uint32_t w = 320U, h = 180U;
+    const uint32_t srcLen = w * h * 3U / 2U;
+    std::vector<uint8_t> src(srcLen, 0);
+    for (uint32_t r = 0; r < h; ++r) {
+        memset(src.data() + r * w, static_cast<int>(r & 0xFF), w);
+        src[r * w + (w - 1U)] = 0x77U;
+    }
+    for (uint32_t r = 0; r < h / 2U; ++r) {
+        uint8_t* row = src.data() + w * h + r * w;
+        for (uint32_t c = 0; c < w; c += 2U) { row[c] = 0x40U; row[c + 1U] = 0xC0U; }
+    }
+    const auto g320 = CalcNv12Linear(w, h);
+    CHECK(g320.yStride == 384U && g320.yScanlines == 192U && g320.uvScanlines == 96U);
+    std::vector<uint8_t> dst(CalcEncInputFrameSize(w, h), 0xAA);
+    CHECK(PackTightNv12ToAligned(src.data(), srcLen, w, h, dst.data(), static_cast<uint32_t>(dst.size())) == g320.yPlaneBytes + g320.uvPlaneBytes);
+    CHECK(dst[0] == 0U && dst[319] == 0x77U && dst[383] == 0x77U); // Right-edge replicated
+    CHECK(dst[191U * 384U] == 179U);                              // Bottom-edge replicated
+    CHECK(dst[g320.yPlaneBytes + 320U] == 0x40U && dst[g320.yPlaneBytes + 321U] == 0xC0U); // UV edge pair replicated
+    CHECK(dst[g320.yPlaneBytes + 95U * 384U] == 0x40U && dst[g320.yPlaneBytes + 95U * 384U + 1U] == 0xC0U);
+    CHECK(PackTightNv12ToAligned(src.data(), srcLen - 1U, w, h, dst.data(), static_cast<uint32_t>(dst.size())) == 0U);
+    CHECK(PackTightNv12ToAligned(src.data(), srcLen, 127U, 96U, dst.data(), static_cast<uint32_t>(dst.size())) == 0U);
+
+    // 6. Encoder state helpers (tags, FIFO, completion, drain, level picker)
+    EncodeSession e{};
+    ResetEncInputTags(e);
+    const uint64_t et0 = RecordEncSubmitTag(e, 33333ULL, 0xCAFEBABE00000001ULL);
+    uint64_t ots = 0ULL, otag = 0ULL;
+    ResolveEncPacketTag(e, et0, ots, otag);
+    CHECK(ots == 33333ULL && otag == 0xCAFEBABE00000001ULL);
+    CHECK(CompleteEncBuffer(e, 0x01001005U, true) && e.ebdReceived && !e.sessionError && e.infoCount == 1U);
+    CHECK(!CompleteEncBuffer(e, 0x100CU, false) && e.sessionError && e.lastError == 0x100CU);
+    ReadyEncPacketMeta pm{};
+    for (uint32_t i = 0U; i < kEncReadyFifoCap; ++i) { pm.outSlot = i; CHECK(PushReadyEncPacket(e, pm)); }
+    CHECK(!PushReadyEncPacket(e, pm));
+    e.eosReached = true;
+    CHECK(!EncDrainComplete(e));
+    for (uint32_t i = 0U; i < kEncReadyFifoCap; ++i) CHECK(PopReadyEncPacket(e, pm) && pm.outSlot == i);
+    CHECK(EncDrainComplete(e));
+    CHECK(PickEncLevel(kCodecH264, 1280U, 720U) == kH264Level41);
+    CHECK(PickEncLevel(kCodecH264, 3840U, 2160U) == kH264Level51);
+    CHECK(PickEncLevel(kCodecHevc, 1920U, 1080U) == kHevcLevel41);
+    CHECK(PickEncLevel(kCodecHevc, 3840U, 2160U) == kHevcLevel51);
+    CHECK(!ShouldSendEncReqSync(1U, false, true, false));  // Frame 0 skips REQUEST_SYNC_FRAME
+    CHECK(ShouldSendEncReqSync(2U, false, true, false));   // Mid-stream keyframe sends REQUEST_SYNC_FRAME
+    CHECK(!ShouldSendEncReqSync(2U, true, true, false));   // NO_REQ_SYNC suppresses it
+    CHECK(!ShouldSendEncReqSync(2U, false, false, false)); // Non-keyframe skips it
+    CHECK(!ShouldSendEncReqSync(2U, false, true, true));   // Pure EOS skips it
+}
+
 int main() {
     TestAbi5AndSocProfile();
+    TestEncArpAndFirstFrame();
+    TestStage3MultiSessionAndEncode();
     TestBufferInformation();
     TestMediaCore();
     TestV6Wire();
