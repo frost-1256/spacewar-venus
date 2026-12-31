@@ -19,10 +19,41 @@ struct Geometry {
             cw && ch && cw<=w && ch<=h && x<=w-cw && y<=h-ch;
     }
     uint32_t bytes() const noexcept { return valid()?w*h*3/2:0; }
+    uint32_t bytesForStride(uint32_t stride) const noexcept {
+        if (!valid() || stride < w || stride > 8192U) return 0U;
+        const uint64_t rows = uint64_t(h) + uint64_t(h / 2U);
+        const uint64_t total = uint64_t(stride) * rows;
+        return total <= 0xFFFFFFFFULL ? static_cast<uint32_t>(total) : 0U;
+    }
     bool operator==(const Geometry& b) const noexcept {
         return w==b.w && h==b.h && x==b.x && y==b.y && cw==b.cw && ch==b.ch;
     }
 };
+
+inline bool CopyNv12Strided(const uint8_t* src, uint32_t w, uint32_t h,
+                            uint8_t* dst, uint32_t dstStride, uint32_t dstCap) noexcept {
+    if (!src || !dst || w < 2U || h < 2U || ((w | h) & 1U) || dstStride < w) return false;
+    const uint32_t uvH = h >> 1;
+    const uint64_t need = uint64_t(dstStride) * (uint64_t(h) + uvH);
+    if (need > dstCap) return false;
+    if (dstStride == w) {
+        memcpy(dst, src, static_cast<size_t>(need));
+        return true;
+    }
+    for (uint32_t r = 0U; r < h; ++r) {
+        memcpy(dst + static_cast<size_t>(r) * dstStride, src + static_cast<size_t>(r) * w, w);
+    }
+    const uint8_t* srcUv = src + static_cast<size_t>(w) * h;
+    uint8_t* dstUv = dst + static_cast<size_t>(dstStride) * h;
+    for (uint32_t r = 0U; r < uvH; ++r) {
+        memcpy(dstUv + static_cast<size_t>(r) * dstStride, srcUv + static_cast<size_t>(r) * w, w);
+    }
+    return true;
+}
+
+inline const Bytes& SelectExtradataBlob(const Bytes& seqHdr, const Bytes& userData) noexcept {
+    return !seqHdr.empty() ? seqHdr : userData;
+}
 
 inline size_t Prefix(const Bytes& b,size_t i) {
     if (i>=b.size() || b.size()-i<3 || b[i] || b[i+1]) return 0;
@@ -137,28 +168,66 @@ struct Tracker {
     }
 };
 
+constexpr size_t kMaxInFlightInputs = 8U;
+constexpr size_t kMaxQueuedOutputs  = 4U;
+
 enum class Signal { Need,Have,Change,Drained };
+// Pipelined async MFT credit/backpressure state machine:
+// keeps at most 1 outstanding METransformNeedInput event in the MF event queue
+// (safe for flush/drain), while allowing up to maxInFlight inputs and maxOutputs
+// queued samples concurrently.
 struct Flow {
-    bool running=false,credit=false,draining=false,output=false,change=false;
+    bool running=false,draining=false,change=false;
+    size_t inputCredits=0,inFlightInputs=0,queuedOutputs=0;
+    size_t maxInFlight=kMaxInFlightInputs;
+    size_t maxOutputs=kMaxQueuedOutputs;
     std::deque<Signal> events;
-    void reset() { events.clear(); running=credit=draining=output=change=false; }
+
+    bool hasCredit() const noexcept { return inputCredits>0; }
+    bool hasOutput() const noexcept { return queuedOutputs>0; }
+    void reset() {
+        events.clear();
+        running=draining=change=false;
+        inputCredits=inFlightInputs=queuedOutputs=0;
+    }
     void need() {
-        if (running && !credit && !draining && !output) {
-            events.push_back(Signal::Need); credit=true;
+        if (running && !inputCredits && !draining && !change &&
+            inFlightInputs < maxInFlight && queuedOutputs < maxOutputs) {
+            events.push_back(Signal::Need);
+            inputCredits=1;
         }
     }
     bool accept() {
-        if (!credit || !running || draining) return false;
-        credit=false; return true;
+        if (!inputCredits || !running || draining) return false;
+        inputCredits=0;
+        ++inFlightInputs;
+        need();
+        return true;
     }
-    void end() { running=credit=false; }
+    void inputDone() {
+        if (inFlightInputs) --inFlightInputs;
+        need();
+    }
+    void end() { running=false; inputCredits=0; }
     void drain() { end(); draining=true; }
-    void publish(bool changed) {
-        output=true; change=changed;
-        events.push_back(changed?Signal::Change:Signal::Have);
+    void publish() {
+        ++queuedOutputs;
+        events.push_back(Signal::Have);
+    }
+    void beginChange() {
+        change=true;
+        events.push_back(Signal::Change);
     }
     void renegotiated() {
-        if (change) { change=false; events.push_back(Signal::Have); }
+        if (change) {
+            change=false;
+            if (queuedOutputs) events.push_back(Signal::Have);
+            need();
+        }
+    }
+    void outputTaken() {
+        if (queuedOutputs) --queuedOutputs;
+        need();
     }
     void complete() { draining=false; events.push_back(Signal::Drained); }
 };

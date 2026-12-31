@@ -10,7 +10,19 @@
 
 #define FILE_DEVICE_EPIVENUS 0x0000800BU
 
-#define EPIVENUS_ABI_VERSION 4U
+#define EPIVENUS_ABI_VERSION 5U
+
+// Device interface GUID for PnP discovery (including sandboxed GPU processes)
+// {7A4E9C21-5B38-4D6F-A219-8C3E6F10B452}
+#ifdef GUID_DEFINED
+#ifdef __cplusplus
+inline constexpr GUID GUID_DEVINTERFACE_EPIVENUS =
+    {0x7A4E9C21, 0x5B38, 0x4D6F, {0xA2, 0x19, 0x8C, 0x3E, 0x6F, 0x10, 0xB4, 0x52}};
+#else
+static const GUID GUID_DEVINTERFACE_EPIVENUS =
+    {0x7A4E9C21, 0x5B38, 0x4D6F, {0xA2, 0x19, 0x8C, 0x3E, 0x6F, 0x10, 0xB4, 0x52}};
+#endif
+#endif
 
 // Core bring-up & diagnostic IOCTLs
 #define IOCTL_EPIVENUS_GET_DIAG \
@@ -22,6 +34,9 @@
 #define IOCTL_EPIVENUS_SHUTDOWN \
     CTL_CODE(FILE_DEVICE_EPIVENUS, 0x802U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
+#define IOCTL_EPIVENUS_GET_INFO \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x803U, METHOD_BUFFERED, FILE_READ_ACCESS)
+
 // Stage 1 / Stage 2 Hardware Decode Session IOCTLs (used by epivenusctl & EpiVenusMft.dll)
 #define IOCTL_EPIVENUS_DEC_OPEN \
     CTL_CODE(FILE_DEVICE_EPIVENUS, 0x810U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -30,7 +45,7 @@
     CTL_CODE(FILE_DEVICE_EPIVENUS, 0x811U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define IOCTL_EPIVENUS_DEC_DEQUEUE \
-    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x812U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x812U, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define IOCTL_EPIVENUS_DEC_FLUSH \
     CTL_CODE(FILE_DEVICE_EPIVENUS, 0x813U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -57,6 +72,20 @@
 #define EPIVENUS_STOP_OPEN 1U
 #define EPIVENUS_STOP_LOAD 2U
 #define EPIVENUS_STOP_START 3U
+// Optional EPIVENUS_DEC_OPEN_IN.flags bits
+#define EPIVENUS_OPEN_FLAG_DECODE_ORDER 0x00000010U
+#define EPIVENUS_OPEN_FLAG_UNCACHED_OPB 0x00000020U
+// EPIVENUS_DEC_OPEN_OUT.flags bits
+#define EPIVENUS_OPEN_OUT_DECODE_ORDER_ACTIVE    0x00000001U
+#define EPIVENUS_OPEN_OUT_DECODE_ORDER_FALLBACK  0x00000002U
+#define EPIVENUS_OPEN_OUT_OPB_CACHED             0x00000004U
+#define EPIVENUS_OPEN_OUT_DECODE_ORDER_SUPPORTED 0x00000008U
+
+// EPIVENUS_INFO_OUT.capFlags bits (SoC-agnostic capabilities)
+#define EPIVENUS_CAP_DECODE_ORDER  0x00000001U
+#define EPIVENUS_CAP_CACHED_OPB    0x00000002U
+#define EPIVENUS_CAP_DIRECT_DEQ    0x00000004U
+#define EPIVENUS_CAP_USER_TAG      0x00000008U
 // Probe request flags
 #define EPIVENUS_PROBE_CLOCKS_ONLY   0x00000001U
 #define EPIVENUS_PROBE_SMMU_ONLY     0x00000002U
@@ -192,6 +221,20 @@ struct EPIVENUS_DIAG_OUT {
     uint32_t lastEventData2;
 };
 
+struct EPIVENUS_INFO_OUT {
+    uint32_t abiVersion;
+    uint32_t structSize;
+    uint32_t supportedDecCodecs; // EPIVENUS_CODEC_* bitmask
+    uint32_t supportedEncCodecs; // EPIVENUS_CODEC_* bitmask
+    uint32_t maxWidth;
+    uint32_t maxHeight;
+    uint32_t capFlags;           // EPIVENUS_CAP_*
+    uint32_t maxOppIndex;
+    uint32_t defaultOppIndex;
+    uint32_t reserved;
+    char     socName[32];        // Informational only (e.g. "SM7325-IRIS2_1")
+};
+
 struct EPIVENUS_DEC_OPEN_IN {
     uint32_t abiVersion;
     uint32_t codec;       // EPIVENUS_CODEC_H264 / HEVC / VP9 / VP8 / MPEG2
@@ -214,6 +257,12 @@ struct EPIVENUS_DEC_OPEN_OUT {
     uint32_t dpbSize;
     uint32_t dpbCount;
     uint32_t opbCount;
+    uint32_t flags;        // EPIVENUS_OPEN_OUT_*
+    uint32_t abiVersion;   // EPIVENUS_ABI_VERSION
+    uint32_t decCodecMask; // EPIVENUS_CODEC_* supported by active VPU
+    uint32_t maxWidth;
+    uint32_t maxHeight;
+    uint32_t reserved;
 };
 
 struct EPIVENUS_DEC_SUBMIT_IN {
@@ -222,6 +271,7 @@ struct EPIVENUS_DEC_SUBMIT_IN {
     uint64_t timestampUs;
     uint32_t dataBytes;   // Number of compressed bytes immediately following this header
     uint32_t timeoutMs;   // Wait budget for EBD + any reconfig (default 1000 ms)
+    uint64_t userTag;     // Opaque 64-bit caller tag echoed verbatim on dequeued frame
     // Followed by uint8_t bitstream[dataBytes]
 };
 
@@ -265,6 +315,7 @@ struct EPIVENUS_DEC_DEQUEUE_OUT {
     uint32_t pictureType;
     uint32_t payloadBytes; // Bytes of NV12 data immediately following this header
     uint32_t readyRemaining;
+    uint64_t userTag;      // Opaque 64-bit tag echoed verbatim from matching submitted AU
     // Followed by uint8_t nv12[payloadBytes]
 };
 

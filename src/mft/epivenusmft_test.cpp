@@ -16,7 +16,58 @@ struct Options {
     fs::path input,out;
     unsigned codec=0;
     bool direct=true;
+    bool d3d11=false;
     UINT32 width=1280,height=720;
+};
+
+struct D3D11TestContext {
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IMFDXGIDeviceManager> mgr;
+    ComPtr<ID3D11Texture2D> staging;
+    UINT stagW=0,stagH=0,resetToken=0;
+    void init() {
+        UINT flags=D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL got{};
+        HRESULT hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,flags,
+                                     levels,2,D3D11_SDK_VERSION,&dev,&got,&ctx);
+        if (FAILED(hr)) {
+            hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 levels,2,D3D11_SDK_VERSION,&dev,&got,&ctx);
+        }
+        if (FAILED(hr)) {
+            hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 levels,2,D3D11_SDK_VERSION,&dev,&got,&ctx);
+        }
+        check(hr);
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(dev.As(&mt))) (void)mt->SetMultithreadProtected(TRUE);
+        check(MFCreateDXGIDeviceManager(&resetToken,&mgr));
+        check(mgr->ResetDevice(dev.Get(),resetToken));
+    }
+    void readNv12(ID3D11Texture2D* tex,UINT32 w,UINT32 h,std::vector<BYTE>& out) {
+        if (!staging || stagW!=w || stagH!=h) {
+            staging.Reset();
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=w; d.Height=h; d.MipLevels=1; d.ArraySize=1;
+            d.Format=DXGI_FORMAT_NV12; d.SampleDesc.Count=1;
+            d.Usage=D3D11_USAGE_STAGING; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            check(dev->CreateTexture2D(&d,nullptr,&staging));
+            stagW=w; stagH=h;
+        }
+        ctx->CopyResource(staging.Get(),tex);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&map));
+        out.resize(size_t(w)*(h+h/2));
+        for (UINT32 y=0;y<h;++y)
+            memcpy(out.data()+size_t(y)*w,static_cast<const BYTE*>(map.pData)+size_t(y)*map.RowPitch,w);
+        const BYTE* uvSrc=static_cast<const BYTE*>(map.pData)+size_t(h)*map.RowPitch;
+        BYTE* uvDst=out.data()+size_t(h)*w;
+        for (UINT32 y=0;y<h/2;++y)
+            memcpy(uvDst+size_t(y)*w,uvSrc+size_t(y)*map.RowPitch,w);
+        ctx->Unmap(staging.Get(),0);
+    }
 };
 
 struct Result {
@@ -36,7 +87,7 @@ struct Result {
         if (file.is_open()) file.write(reinterpret_cast<const char*>(p),static_cast<std::streamsize>(n));
         bytes+=n;
     }
-    void consume(IMFSample* s,IMFMediaType* mt) {
+    void consume(IMFSample* s,IMFMediaType* mt,D3D11TestContext* d3d=nullptr) {
         UINT32 w=0,h=0;
         GUID subtype{};
         check(mt->GetGUID(MF_MT_SUBTYPE,&subtype));
@@ -44,6 +95,25 @@ struct Result {
         Geometry g{w,h,0,0,w,h};
         if (!g.valid() || subtype!=MFVideoFormat_NV12) throw MF_E_INVALIDMEDIATYPE;
         ComPtr<IMFMediaBuffer> b;
+        check(s->GetBufferByIndex(0,&b));
+        if (d3d) {
+            ComPtr<IMFDXGIBuffer> dxgi;
+            check(b.As(&dxgi));
+            ComPtr<ID3D11Texture2D> tex;
+            check(dxgi->GetResource(IID_PPV_ARGS(&tex)));
+            std::vector<BYTE> linear;
+            d3d->readNv12(tex.Get(),w,h,linear);
+            if (!count) {
+                const auto center=(h/2)*w+w/2;
+                const auto uv=(h+h/4)*w+((w/2)&~1U);
+                printf("NV12(D3D11) %ux%u center YUV=(%u,%u,%u)\n",w,h,linear[center],linear[uv],linear[uv+1]);
+                fflush(stdout);
+            }
+            for (UINT32 y=0;y<h+h/2;++y) row(linear.data()+size_t(y)*w,w);
+            ++count;
+            return;
+        }
+        b.Reset();
         check(s->ConvertToContiguousBuffer(&b));
         LockedBuffer l(b.Get());
         UINT32 pitch=MFGetAttributeUINT32(mt,MF_MT_DEFAULT_STRIDE,w);
@@ -113,6 +183,10 @@ struct Instance {
         ComPtr<IMFAttributes> a;
         check(mft->GetAttributes(&a));
         if (!MFGetAttributeUINT32(a.Get(),MF_TRANSFORM_ASYNC,0)) throw E_UNEXPECTED;
+        if (!MFGetAttributeUINT32(a.Get(),MF_SA_D3D11_AWARE,0)) throw E_UNEXPECTED;
+        ComPtr<IMFAttributes> oa;
+        check(mft->GetOutputStreamAttributes(0,&oa));
+        if (!(MFGetAttributeUINT32(oa.Get(),MF_SA_D3D11_BINDFLAGS,0)&D3D11_BIND_SHADER_RESOURCE)) throw E_UNEXPECTED;
         if (mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)!=MF_E_TRANSFORM_ASYNC_LOCKED)
             throw E_UNEXPECTED;
         check(a->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE));
@@ -166,6 +240,14 @@ void smoke() {
     ComPtr<IMFMediaEventGenerator> gen;
     check(instance.mft.As(&gen));
     ComPtr<EventWait> waiter; waiter.Attach(new EventWait);
+    check(m->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,0));
+    {
+        auto es=videoType(MFVideoFormat_H264_ES);
+        check(MFSetAttributeSize(es.Get(),MF_MT_FRAME_SIZE,1280,720));
+        const BYTE spsPps[]={0,0,0,1,0x67,1,0,0,0,1,0x68,2};
+        check(es->SetBlob(MF_MT_USER_DATA,spsPps,sizeof(spsPps)));
+        check(m->SetInputType(0,es.Get(),MFT_SET_TYPE_TEST_ONLY));
+    }
     for (DWORD i=0;i<3;++i) {
         ComPtr<IMFMediaType> in,out;
         check(m->GetInputAvailableType(0,i,&in));
@@ -174,6 +256,12 @@ void smoke() {
         check(m->SetInputType(0,in.Get(),0));
         check(m->GetOutputAvailableType(0,0,&out));
         if (MFGetAttributeUINT32(out.Get(),MF_MT_SAMPLE_SIZE,0)!=1382400) throw E_UNEXPECTED;
+        {
+            auto padded=videoType(MFVideoFormat_NV12);
+            check(MFSetAttributeSize(padded.Get(),MF_MT_FRAME_SIZE,1280,720));
+            check(padded->SetUINT32(MF_MT_DEFAULT_STRIDE,1408));
+            check(m->SetOutputType(0,padded.Get(),MFT_SET_TYPE_TEST_ONLY));
+        }
         check(m->SetOutputType(0,out.Get(),0));
         check(m->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0));
         check(m->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0));
@@ -210,6 +298,13 @@ void decode(Options o) {
     Instance instance;
     instance.create(o);
     auto* m=instance.mft.Get();
+    D3D11TestContext d3d;
+    if (o.d3d11) {
+        d3d.init();
+        check(m->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(d3d.mgr.Get())));
+        puts("D3D11 manager attached (MF_SA_D3D11_AWARE=1)");
+        fflush(stdout);
+    }
     ComPtr<IMFMediaEventGenerator> gen;
     check(instance.mft.As(&gen));
     ComPtr<EventWait> waiter; waiter.Attach(new EventWait);
@@ -249,13 +344,14 @@ void decode(Options o) {
             if (hr==MF_E_TRANSFORM_STREAM_CHANGE) { negotiate(); continue; }
             check(hr);
             if (!s) throw E_UNEXPECTED;
-            stats.consume(s.Get(),out.Get());
+            stats.consume(s.Get(),out.Get(),o.d3d11?&d3d:nullptr);
         } else if (type==METransformDrainComplete) {
             if (!draining) throw E_UNEXPECTED;
             break;
         }
     }
     check(m->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0));
+    if (o.d3d11) check(m->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,0));
     printf("Submitted %zu access units. ",i);
     stats.finish();
 }
@@ -297,12 +393,32 @@ void reader(const Options& o) {
     }
     stats.finish();
 }
+void runRegEntry(const char* entryName) {
+    wchar_t exe[32768]{};
+    auto n=GetModuleFileNameW(nullptr,exe,32768);
+    if (!n || n>=32768) throw winerr();
+    auto path=fs::path(exe).parent_path()/L"EpiVenusMft.dll";
+    HMODULE dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) throw winerr();
+    FARPROC proc=GetProcAddress(dll,entryName);
+    if (!proc) { HRESULT hr=winerr(); FreeLibrary(dll); throw hr; }
+    using FnReg=HRESULT(WINAPI*)();
+    FnReg fn=nullptr;
+    static_assert(sizeof(fn)==sizeof(proc));
+    memcpy(&fn,&proc,sizeof(fn));
+    HRESULT hr=fn();
+    FreeLibrary(dll);
+    printf("%s HRESULT=0x%08lX\n",entryName,static_cast<unsigned long>(hr));
+    check(hr);
+}
 }
 
 int wmain(int argc,wchar_t** argv) {
     auto hr=boundary([&]() -> HRESULT {
         Runtime runtime;
         if (argc==2 && !wcscmp(argv[1],L"smoke")) { smoke(); return S_OK; }
+        if (argc==2 && !wcscmp(argv[1],L"register")) { runRegEntry("DllRegisterServer"); return S_OK; }
+        if (argc==2 && !wcscmp(argv[1],L"unregister")) { runRegEntry("DllUnregisterServer"); return S_OK; }
         if (argc==2 && !wcscmp(argv[1],L"enum")) {
             bool ok=true;
             for (unsigned i=0;i<3;++i) if (!findDecoder(i)) ok=false;
@@ -314,6 +430,7 @@ int wmain(int argc,wchar_t** argv) {
             if (!wcscmp(argv[i],L"--out") && i+1<argc) o.out=argv[++i];
             else if (!wcscmp(argv[i],L"--direct")) o.direct=true;
             else if (!wcscmp(argv[i],L"--enum")) o.direct=false;
+            else if (!wcscmp(argv[i],L"--d3d11")) o.d3d11=true;
             else if (!wcscmp(argv[i],L"--codec") && i+1<argc) {
                 ++i;
                 if (!_wcsicmp(argv[i],L"h264")) o.codec=0;
@@ -331,7 +448,7 @@ int wmain(int argc,wchar_t** argv) {
     });
     if (FAILED(hr)) {
         fprintf(stderr,"epivenusmft_test failed HRESULT=0x%08lX\n",static_cast<unsigned long>(hr));
-        if (hr==E_INVALIDARG) fprintf(stderr,"enum | decode FILE --codec h264|hevc|vp9 [--size WxH] [--direct|--enum] [--out FILE] | source-reader FILE [--out FILE]\n");
+        if (hr==E_INVALIDARG) fprintf(stderr,"enum | decode FILE --codec h264|hevc|vp9 [--size WxH] [--direct|--enum] [--d3d11] [--out FILE] | source-reader FILE [--out FILE]\n");
         return 1;
     }
     return 0;

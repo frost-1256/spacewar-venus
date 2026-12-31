@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <vector>
+#include <windows.h>
+#include <winioctl.h>
+#include "../src/common/epivenus_ioctl.h"
 #include "../src/mft/mft_core.hxx"
 #include "../src/common/frame_split.hxx"
 #define EPIVENUS_HOST_TEST
@@ -440,6 +443,10 @@ static void TestV6Wire() {
     BuildSessionSetProp1(a,9,kPropConfigVideoCoresUsage,1); Wire(a,{24,0x11001,9,1,0x2002,1});
     BuildSessionSetProp1(a,9,kPropParamWorkRoute,1); Wire(a,{24,0x11001,9,1,0x1017,1});
     BuildSessionSetProp1(a,9,kPropParamVdecEnableSuffSeqChg,1); Wire(a,{24,0x11001,9,1,0x100300b,1});
+    CHECK(kPropParamVdecOutputOrder == 0x01203005U);
+    CHECK(kOutputOrderDisplay == 0x01000001U && kOutputOrderDecode == 0x01000002U);
+    BuildSessionSetOutputOrder(a,9,kOutputOrderDecode); Wire(a,{24,0x11001,9,1,0x01203005U,0x01000002U});
+    BuildSessionSetOutputOrder(a,9,kOutputOrderDisplay); Wire(a,{24,0x11001,9,1,0x01203005U,0x01000001U});
     SessionSetProp2U32Pkt b{}; BuildSessionSetProp2(b,9,kPropParamBufferSizeActual,kBufOutput2,4096);
     Wire(b,{28,0x11001,9,1,0x20100c,3,4096});
     BuildSessionSetProp2(b,9,kPropParamVdecConcealColor,0x808010,0x08020010);
@@ -557,6 +564,67 @@ static void TestBufferInformation() {
     CHECK(!CompleteBuffer(other,0x01002000,true) && other.sessionError);
 }
 
+static void TestAbi5AndSocProfile() {
+    CHECK(EPIVENUS_ABI_VERSION == 5U);
+    CHECK((IOCTL_EPIVENUS_DEC_DEQUEUE & 3U) == METHOD_OUT_DIRECT);
+    CHECK((IOCTL_EPIVENUS_DEC_SUBMIT & 3U) == METHOD_BUFFERED);
+    CHECK((IOCTL_EPIVENUS_GET_INFO & 3U) == METHOD_BUFFERED);
+    CHECK((IOCTL_EPIVENUS_DEC_OPEN & 3U) == METHOD_BUFFERED);
+    CHECK(sizeof(EPIVENUS_INFO_OUT) == 72U);
+    CHECK(sizeof(EPIVENUS_DEC_OPEN_OUT) == 72U);
+    CHECK(sizeof(EPIVENUS_DEC_SUBMIT_IN) == 32U && offsetof(EPIVENUS_DEC_SUBMIT_IN, userTag) == 24U);
+    CHECK(sizeof(EPIVENUS_DEC_DEQUEUE_OUT) == 80U && offsetof(EPIVENUS_DEC_DEQUEUE_OUT, userTag) == 72U);
+    CHECK((EPIVENUS_OPEN_FLAG_DECODE_ORDER & EPIVENUS_OPEN_FLAG_UNCACHED_OPB) == 0U);
+    CHECK((EPIVENUS_OPEN_FLAG_DECODE_ORDER & (EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG | 3U)) == 0U);
+    CHECK((EPIVENUS_OPEN_FLAG_UNCACHED_OPB & (EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG | 3U)) == 0U);
+    CHECK(GUID_DEVINTERFACE_EPIVENUS.Data1 == 0x7A4E9C21U);
+
+    // Multi-SoC profile sanity
+    CHECK(kActiveSocProfile.pasId == kVenusPasId);
+    CHECK(kActiveSocProfile.smmuClientId == 0x04U && kActiveSocProfile.smmuCbIndex == 0x0AU);
+    CHECK(kActiveSocProfile.gccBasePa == kGccBasePa && kActiveSocProfile.venusBasePa == kVenusBasePa);
+    CHECK(kActiveSocProfile.fwCarveoutDefault == 0x8A700000ULL && kActiveSocProfile.fwCarveoutSizeDef == 0x00500000U);
+    CHECK(kActiveSocProfile.maxWidth == 4096U && kActiveSocProfile.maxHeight == 2176U);
+    CHECK(kActiveSocProfile.decCodecMask == (EPIVENUS_CODEC_H264 | EPIVENUS_CODEC_MPEG2 | EPIVENUS_CODEC_VP8 | EPIVENUS_CODEC_HEVC | EPIVENUS_CODEC_VP9));
+    CHECK(kActiveSocProfile.oppCount == 5U && kActiveSocProfile.opps[0].pllL == 0x14U);
+
+    // UserTag round-trip (duplicate timestamps, out-of-order B-frames, wrap-around, fallback)
+    using namespace epi::venus::drv;
+    DecodeSession s{};
+    ResetInputTags(s);
+    const uint64_t t0 = RecordSubmitTag(s, 1000ULL, 0x1111222233334444ULL);
+    const uint64_t t1 = RecordSubmitTag(s, 1000ULL, 0xAAAABBBBCCCCDDDDULL);
+    const uint64_t t2 = RecordSubmitTag(s, 0ULL, 0xFFFFFFFF00000001ULL);
+    uint64_t ts = 0ULL, tag = 0ULL;
+    ResolveFrameTag(s, t2, ts, tag);
+    CHECK(ts == 0ULL && tag == 0xFFFFFFFF00000001ULL);
+    ResolveFrameTag(s, t0, ts, tag);
+    CHECK(ts == 1000ULL && tag == 0x1111222233334444ULL);
+    ResolveFrameTag(s, t1, ts, tag);
+    CHECK(ts == 1000ULL && tag == 0xAAAABBBBCCCCDDDDULL);
+    // Missing/evicted fallback
+    ResolveFrameTag(s, t0, ts, tag);
+    CHECK(ts == t0 && tag == 0ULL);
+    // Wrap past kMaxTagEntries
+    uint64_t lastTok = 0ULL;
+    for (uint32_t i = 0; i < kMaxTagEntries + 5U; ++i) {
+        lastTok = RecordSubmitTag(s, 5000ULL + i, 9000ULL + i);
+    }
+    ResolveFrameTag(s, lastTok, ts, tag);
+    CHECK(ts == 5000ULL + kMaxTagEntries + 4U && tag == 9000ULL + kMaxTagEntries + 4U);
+
+    // PackLinearNv12 contiguous fast-path (width aligned to 128)
+    const auto g128 = CalcNv12Linear(128U, 96U);
+    CHECK(g128.yStride == 128U && g128.uvStride == 128U);
+    std::vector<uint8_t> src(g128.totalBytes, 0xEE);
+    for (uint32_t r = 0; r < 96U; ++r) memset(src.data() + r * 128U, static_cast<int>(r & 0xFF), 128U);
+    for (uint32_t r = 0; r < 48U; ++r) memset(src.data() + g128.yPlaneBytes + r * 128U, static_cast<int>((r + 100U) & 0xFF), 128U);
+    std::vector<uint8_t> dst(128U * 96U * 3U / 2U, 0);
+    CHECK(PackLinearNv12(src.data(), static_cast<uint32_t>(src.size()), 0U, g128, true,
+                         dst.data(), static_cast<uint32_t>(dst.size())) == dst.size());
+    CHECK(dst[0] == 0 && dst[95U * 128U] == 95 && dst[128U * 96U] == 100 && dst[128U * 96U + 47U * 128U] == 147);
+}
+
 static void TestMediaCore() {
     using namespace epi::mft;
     Converter c;
@@ -612,19 +680,55 @@ static void TestMediaCore() {
     Flow f;
     f.need(); CHECK(f.events.empty() && !f.accept());
     f.running=true; f.need(); f.need();
-    CHECK(f.events.size()==1 && f.events.front()==Signal::Need && f.accept() && !f.accept());
-    f.publish(true); f.need();
-    CHECK(f.events.back()==Signal::Change && !f.credit && f.output);
-    f.renegotiated(); CHECK(f.events.back()==Signal::Have && !f.change);
-    f.output=false; f.need(); CHECK(f.credit);
-    f.end(); CHECK(!f.accept());
-    f.drain(); f.need(); CHECK(f.draining && !f.credit);
-    f.publish(false); f.output=false; f.complete();
-    CHECK(!f.draining && f.events.back()==Signal::Drained);
-    f.reset(); CHECK(f.events.empty() && !f.credit && !f.running);
+    CHECK(f.events.size()==1 && f.events.front()==Signal::Need && f.inputCredits==1);
+    // Pipelining allows up to maxInFlight concurrent inputs while keeping at most 1 queued Need event
+    f.maxInFlight=3; f.maxOutputs=2;
+    CHECK(f.accept() && f.inFlightInputs==1 && f.inputCredits==1);
+    CHECK(f.accept() && f.inFlightInputs==2 && f.inputCredits==1);
+    CHECK(f.accept() && f.inFlightInputs==3 && f.inputCredits==0);
+    CHECK(!f.accept());
+    // Completing an input frees a credit
+    f.inputDone(); CHECK(f.inFlightInputs==2 && f.inputCredits==1);
+    // Output backpressure pauses input requests once queuedOutputs == maxOutputs
+    f.publish(); CHECK(f.queuedOutputs==1 && f.events.back()==Signal::Have);
+    f.publish(); CHECK(f.queuedOutputs==2);
+    CHECK(f.accept() && f.inFlightInputs==3 && f.inputCredits==0);
+    f.inputDone(); CHECK(f.inFlightInputs==2 && f.inputCredits==0); // blocked by maxOutputs
+    // Dynamic format change blocks new Need events until renegotiated
+    f.beginChange(); CHECK(f.change && f.events.back()==Signal::Change);
+    f.outputTaken(); CHECK(f.queuedOutputs==1 && f.inputCredits==0);
+    f.renegotiated(); CHECK(!f.change && f.events.back()==Signal::Need && f.inputCredits==1);
+    f.end(); CHECK(!f.accept() && !f.hasCredit());
+    f.drain(); f.need(); CHECK(f.draining && !f.hasCredit());
+    f.outputTaken(); f.complete();
+    CHECK(!f.draining && !f.hasOutput() && f.events.back()==Signal::Drained);
+    f.reset(); CHECK(f.events.empty() && !f.hasCredit() && !f.hasOutput() && !f.running);
+
+    // Padded NV12 stride packing & Geometry::bytesForStride
+    Geometry gp{4,4,0,0,4,4};
+    CHECK(gp.bytes()==24U && gp.bytesForStride(4U)==24U && gp.bytesForStride(8U)==48U);
+    CHECK(gp.bytesForStride(2U)==0U && gp.bytesForStride(9000U)==0U);
+    const uint8_t tight[24]={
+        0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15,
+        16,17,18,19, 20,21,22,23
+    };
+    uint8_t padded[48]{};
+    CHECK(CopyNv12Strided(tight,4,4,padded,8,sizeof(padded)));
+    CHECK(padded[0]==0 && padded[3]==3 && padded[8]==4 && padded[24]==12 && padded[32]==16 && padded[40]==20 && padded[43]==23);
+    CHECK(!CopyNv12Strided(tight,4,4,padded,8,47));
+    CHECK(!CopyNv12Strided(tight,4,4,padded,3,sizeof(padded)));
+    uint8_t same[24]{};
+    CHECK(CopyNv12Strided(tight,4,4,same,4,sizeof(same)) && memcmp(same,tight,24)==0);
+
+    // MF_MT_USER_DATA fallback selection
+    const Bytes seq{1,2,3}, ud{4,5};
+    CHECK(SelectExtradataBlob(seq,ud)==seq);
+    CHECK(SelectExtradataBlob({},ud)==ud);
+    CHECK(SelectExtradataBlob({},{}).empty());
 }
 
 int main() {
+    TestAbi5AndSocProfile();
     TestBufferInformation();
     TestMediaCore();
     TestV6Wire();

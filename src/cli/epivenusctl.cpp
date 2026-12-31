@@ -114,13 +114,14 @@ static uint64_t Fnv1a64(const uint8_t* p, size_t len, uint64_t h = 1469598103934
 
 static int RunDecode(HANDLE h, int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: epivenusctl decode <input> [--codec h264|hevc|vp9|vp8] [--out out.nv12] [--opp N] [--force-opp] [--linux-debug] [--step-stop open|load|start|etb1|full] [--frames N]\n");
+        fprintf(stderr, "Usage: epivenusctl decode <input> [--codec h264|hevc|vp9|vp8] [--out out.nv12] [--opp N] [--force-opp] [--linux-debug] [--decode-order] [--uncached-opb] [--step-stop open|load|start|etb1|full] [--frames N]\n");
         return 1;
     }
     const char* inPath = argv[2];
     const char* outPath = nullptr;
     uint32_t codec = EPIVENUS_CODEC_H264;
     uint32_t opp = 0U, flags = 0U, limit = 0U;
+    bool decodeOrder = false;
     const char* stop = "full";
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--codec") == 0 && i + 1 < argc) {
@@ -133,6 +134,11 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
             flags |= EPIVENUS_FORCE_OPP;
         } else if (strcmp(argv[i], "--linux-debug") == 0) {
             flags |= EPIVENUS_LINUX_DEBUG;
+        } else if (strcmp(argv[i], "--decode-order") == 0) {
+            flags |= EPIVENUS_OPEN_FLAG_DECODE_ORDER;
+            decodeOrder = true;
+        } else if (strcmp(argv[i], "--uncached-opb") == 0) {
+            flags |= EPIVENUS_OPEN_FLAG_UNCACHED_OPB;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             limit = strtoul(argv[++i], nullptr, 10);
             if (!limit) return 1;
@@ -182,7 +188,12 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
             PrintDiag(failure);
         return 2;
     }
-    printf("DEC_OPEN OK: sid=%u\n", openOut.sessionId);
+    printf("DEC_OPEN OK: sid=%u abi=%u codecs=0x%X max=%ux%u flags=0x%X (order=%s opb=%s)\n",
+           openOut.sessionId, openOut.abiVersion, openOut.decCodecMask,
+           openOut.maxWidth, openOut.maxHeight, openOut.flags,
+           (openOut.flags & EPIVENUS_OPEN_OUT_DECODE_ORDER_ACTIVE) ? "decode"
+           : (openOut.flags & EPIVENUS_OPEN_OUT_DECODE_ORDER_FALLBACK) ? "display(fallback)" : "display",
+           (openOut.flags & EPIVENUS_OPEN_OUT_OPB_CACHED) ? "cached" : "wc");
     fflush(stdout);
 
     auto closeSession = [&]() {
@@ -201,13 +212,18 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
     if (outPath) ofs.open(outPath, std::ios::binary);
 
     std::vector<uint8_t> subBuf;
-    std::vector<uint8_t> deqBuf(sizeof(EPIVENUS_DEC_DEQUEUE_OUT) + 16U * 1024U * 1024U); // up to 4K NV12
+    constexpr size_t kMaxNv12Cap = 16U * 1024U * 1024U;
+    std::vector<uint8_t> deqBuf(sizeof(EPIVENUS_DEC_DEQUEUE_OUT) + kMaxNv12Cap);
+    // Size the METHOD_OUT_DIRECT MDL lock to the active frame size instead of 16 MiB.
+    size_t currentNv12Cap = (openOut.nv12Size > 0U && openOut.nv12Size <= kMaxNv12Cap)
+                          ? openOut.nv12Size : kMaxNv12Cap;
 
     LARGE_INTEGER freq{}, tStart{}, tEnd{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tStart);
 
     uint32_t decodedFrames = 0U;
+    uint32_t tagMismatches = 0U;
     uint32_t finalW = 0U, finalH = 0U, reconfigs = 0U;
     uint64_t frameHash = 14695981039346656037ULL;
     uint32_t sampleY = 0U, sampleU = 0U, sampleV = 0U;
@@ -216,8 +232,9 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
         while (true) {
             EPIVENUS_DEC_DEQUEUE_IN dqIn{ openOut.sessionId, waitMs, 1U, 0U };
             DWORD got = 0;
+            const DWORD deqBytes = static_cast<DWORD>(sizeof(EPIVENUS_DEC_DEQUEUE_OUT) + currentNv12Cap);
             if (!DeviceIoControl(h, IOCTL_EPIVENUS_DEC_DEQUEUE, &dqIn, sizeof(dqIn),
-                                 deqBuf.data(), static_cast<DWORD>(deqBuf.size()), &got, nullptr)) {
+                                 deqBuf.data(), deqBytes, &got, nullptr)) {
                 return false;
             }
             const auto* dq = reinterpret_cast<const EPIVENUS_DEC_DEQUEUE_OUT*>(deqBuf.data());
@@ -227,6 +244,15 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
             }
             if (dq->hasFrame) {
                 ++decodedFrames;
+                if (dq->userTag == 0ULL || dq->userTag > units.size()) ++tagMismatches;
+                if (decodeOrder && decodedFrames <= 8U) {
+                    printf("  frame[%u] tag=%llu ts=%llu picType=%u\n",
+                           decodedFrames - 1U,
+                           static_cast<unsigned long long>(dq->userTag),
+                           static_cast<unsigned long long>(dq->timestampUs),
+                           dq->pictureType);
+                    fflush(stdout);
+                }
                 finalW = dq->width;
                 finalH = dq->height;
                 const uint8_t* nv12 = deqBuf.data() + sizeof(EPIVENUS_DEC_DEQUEUE_OUT);
@@ -260,6 +286,7 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
         sh->timestampUs = u.ptsUs;
         sh->dataBytes   = static_cast<uint32_t>(u.length);
         sh->timeoutMs   = 1500U;
+        sh->userTag     = static_cast<uint64_t>(idx) + 1ULL;
         memcpy(subBuf.data() + sizeof(EPIVENUS_DEC_SUBMIT_IN), raw.data() + u.offset, u.length);
 
         EPIVENUS_DEC_SUBMIT_OUT subOut{};
@@ -271,8 +298,11 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
             (void)closeSession();
             return 2;
         }
+        if (subOut.nv12Size > 0U && subOut.nv12Size <= kMaxNv12Cap) {
+            currentNv12Cap = subOut.nv12Size;
+        }
         if (idx == 0U) {
-            printf("DEC_SUBMIT[0] OK: reconfigs=%u ready=%u\n", subOut.reconfigCount, subOut.readyFrames);
+            printf("DEC_SUBMIT[0] OK: reconfigs=%u ready=%u nv12=%u B\n", subOut.reconfigCount, subOut.readyFrames, subOut.nv12Size);
             fflush(stdout);
         }
         if (!strcmp(stop, "etb1")) return closeSession() ? 0 : 2;
@@ -281,7 +311,7 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
     }
 
     // Submit EOS to flush remaining DPB frames
-    EPIVENUS_DEC_SUBMIT_IN eosIn{ openOut.sessionId, EPIVENUS_FRAME_EOS, 0ULL, 0U, 1500U };
+    EPIVENUS_DEC_SUBMIT_IN eosIn{ openOut.sessionId, EPIVENUS_FRAME_EOS, 0ULL, 0U, 1500U, 0ULL };
     EPIVENUS_DEC_SUBMIT_OUT eosOut{};
     DWORD got = 0;
     if (!DeviceIoControl(h, IOCTL_EPIVENUS_DEC_SUBMIT, &eosIn, sizeof(eosIn), &eosOut, sizeof(eosOut), &got, nullptr) ||
@@ -297,8 +327,8 @@ static int RunDecode(HANDLE h, int argc, char** argv) {
     printf("DECODE RESULT: %u/%zu frames decoded (%ux%u, reconfigs=%u) in %.3f s (%.1f fps)\n",
            decodedFrames, units.size(), finalW, finalH, reconfigs, sec, fps);
     fflush(stdout);
-    printf("  Center pixel YUV=(%u, %u, %u)  FNV1a64=0x%016llX\n",
-           sampleY, sampleU, sampleV, static_cast<unsigned long long>(frameHash));
+    printf("  Center pixel YUV=(%u, %u, %u)  FNV1a64=0x%016llX  tagMismatches=%u\n",
+           sampleY, sampleU, sampleV, static_cast<unsigned long long>(frameHash), tagMismatches);
     fflush(stdout);
 
     if (!drained) fprintf(stderr, "EOS drain did not complete.\n");

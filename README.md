@@ -8,7 +8,7 @@ Hardware video decoding on Windows 11 ARM64 for the Nothing Phone (1) (spacewar,
 
 ## Verified on SM7325
 
-With driver 1.0.0.12, all three paths (CLI, direct MFT and enumerated MFT) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip.
+With driver 1.0.0.13 (ABI v5, cached OPB + `METHOD_OUT_DIRECT` dequeue + `GUID_DEVINTERFACE_EPIVENUS` AppContainer SDDL + `OUTPUT_ORDER_DECODE`), all paths (CLI, direct/enumerated CPU MFT, D3D11/DXGI NV12 MFT, and Akatsuki D3D11VA) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip.
 
 | Codec | Frames | FNV-1a 64 |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ With driver 1.0.0.12, all three paths (CLI, direct MFT and enumerated MFT) match
 | HEVC | 30/30 | 0x4BCB4A0098269F78 |
 | VP9 | 30/30 | 0x82499AC45B745DAD |
 
-The CLI also decoded all 120 frames of each 1080p60 input at 29.2 fps for H.264 and 33.2 fps for HEVC. The MFT smoke test, automatic `regsvr32` registration (`MFT_ENUM_FLAG_ASYNCMFT`), `MFTEnumEx` enumeration (`H264`, `HEVC`, `VP90` -> `NV12`), and registered decoding across all three codecs all passed bit-exact on real SM7325 silicon.
+At OPP 1 (240 MHz), the CLI decoded 120/120 frames of 1080p60 at **64.3 fps** (WC) / **56.7 fps** (cached) for H.264 and **85.4 fps** for HEVC. `EpiVenusMft.dll` (`MF_SA_D3D11_AWARE=1`, `IMFDXGIDeviceManager` DXGI NV12 output, multi-frame async pipelining) decoded 1080p60 at **45.8 fps** H.264 / **47.6 fps** HEVC (CPU) and **40.0 fps** H.264 (D3D11 NV12), with automatic `regsvr32` / `MFTEnumEx` discovery (`H264`, `HEVC`, `VP90` -> `NV12`). Paired with Akatsuki `epiumd_vk.dll` D3D11VA, live Google Chrome (`chrome.exe`) hardware video decode (`VP9` and `H.264`, up to 4096×2160) passed on SM7325 + Adreno 642L with zero clock/GDSC leaks.
 
 ## Build on Windows x64
 

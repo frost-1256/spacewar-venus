@@ -26,7 +26,10 @@ namespace {
 
 constexpr ULONG  kPoolTag        = 'neVE'; // 'EVen'
 constexpr ULONG  kMaxFwFileBytes = 0x00400000U;
-constexpr PCWSTR kDefaultFwPath  = L"\\??\\C:\\ProgramData\\spacewar-venus\\vpu20_1v.mbn";
+// Custom device setup class GUID used strictly with WdfDeviceInitSetDeviceClass so the
+// driver's explicit SDDL is not overridden by the System setup class registry ACL.
+constexpr GUID kEpiVenusSecClassGuid =
+    {0x9F3C7B12, 0x4E85, 0x4A2D, {0x9C, 0x61, 0x3B, 0x5E, 0x8D, 0x20, 0xF7, 0xA4}};
 
 struct KernelMmioIo {
     volatile uint8_t* Gcc   = nullptr;
@@ -89,6 +92,8 @@ void SleepMs(uint32_t ms) noexcept {
 }
 
 // Time is in 100 ns units. Each wait owns one spin budget, including first reconfiguration.
+// fastPoll keeps hot decode waits (submit/dequeue) spinning up to 8 ms to avoid the
+// default 15.6 ms Windows timer overshoot at 1080p60.
 struct PollBudget {
     static uint64_t Now() noexcept {
         ULONG64 qpc;
@@ -96,22 +101,36 @@ struct PollBudget {
     }
     const uint64_t start = Now();
     const uint64_t end;
+    const bool     fastPoll;
     unsigned spins = 0U;
-    explicit PollBudget(uint32_t ms) noexcept : end(start + ms * 10000ULL) {}
+    explicit PollBudget(uint32_t ms, bool fast = false) noexcept
+        : end(start + ms * 10000ULL), fastPoll(fast) {}
     bool Pause() noexcept {
         const auto now = Now();
         if (now >= end) return false;
-        if (spins < 80U && now - start < 20000ULL) {
+        const auto elapsed = now - start;
+        if (elapsed < 20000ULL && spins < 140U) {
             ++spins;
+            KeStallExecutionProcessor(15);
+        } else if (fastPoll && elapsed < 80000ULL) {
             KeStallExecutionProcessor(25);
-        } else SleepMs(1U);
+        } else {
+            SleepMs(1U);
+        }
         return true;
     }
 };
 
+bool HasPendingMsg(const DeviceContext* ctx) noexcept {
+    if (!ctx || !ctx->Queues.qhdr[kIfaceqMsgIdx]) return false;
+    const auto* q = ctx->Queues.qhdr[kIfaceqMsgIdx];
+    KeMemoryBarrier();
+    return q->read_idx != q->write_idx;
+}
+
 uint32_t ReadSmmuCb10Reg(DeviceContext* ctx, uint32_t cbRegOff) noexcept {
     if (!ctx->SmmuVa) return 0U;
-    const uint32_t off = 0x80000U + 10U * 0x1000U + cbRegOff;
+    const uint32_t off = 0x80000U + static_cast<uint32_t>(kActiveSocProfile.smmuCbIndex) * 0x1000U + cbRegOff;
     return READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(ctx->SmmuVa + off));
 }
 
@@ -133,27 +152,27 @@ NTSTATUS EnsureMmioMapped(DeviceContext* ctx) noexcept {
     }
     PHYSICAL_ADDRESS pa{};
     if (!ctx->GccVa) {
-        pa.QuadPart = static_cast<LONGLONG>(kGccBasePa);
-        ctx->GccVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kGccSpan, PAGE_READWRITE | PAGE_NOCACHE));
+        pa.QuadPart = static_cast<LONGLONG>(kActiveSocProfile.gccBasePa);
+        ctx->GccVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kActiveSocProfile.gccSpan, PAGE_READWRITE | PAGE_NOCACHE));
         if (!ctx->GccVa) return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (!ctx->VenusVa) {
-        pa.QuadPart = static_cast<LONGLONG>(kVenusBasePa);
-        ctx->VenusVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kVenusSpan, PAGE_READWRITE | PAGE_NOCACHE));
+        pa.QuadPart = static_cast<LONGLONG>(kActiveSocProfile.venusBasePa);
+        ctx->VenusVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kActiveSocProfile.venusSpan, PAGE_READWRITE | PAGE_NOCACHE));
         if (!ctx->VenusVa) return STATUS_INSUFFICIENT_RESOURCES;
     }
     if (!ctx->SmmuVa) {
-        pa.QuadPart = static_cast<LONGLONG>(kAppsSmmuBasePa);
-        ctx->SmmuVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kAppsSmmuSpan, PAGE_READONLY | PAGE_NOCACHE));
+        pa.QuadPart = static_cast<LONGLONG>(kActiveSocProfile.appsSmmuBasePa);
+        ctx->SmmuVa = static_cast<volatile uint8_t*>(MmMapIoSpaceEx(pa, kActiveSocProfile.appsSmmuSpan, PAGE_READONLY | PAGE_NOCACHE));
     }
     ctx->Diag.flags |= EPIVENUS_FLAG_MMIO_MAPPED;
     return STATUS_SUCCESS;
 }
 
 void UnmapAllMmio(DeviceContext* ctx) noexcept {
-    if (ctx->SmmuVa)  { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->SmmuVa), kAppsSmmuSpan); ctx->SmmuVa = nullptr; }
-    if (ctx->VenusVa) { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->VenusVa), kVenusSpan);   ctx->VenusVa = nullptr; }
-    if (ctx->GccVa)   { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->GccVa), kGccSpan);       ctx->GccVa = nullptr; }
+    if (ctx->SmmuVa)  { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->SmmuVa), kActiveSocProfile.appsSmmuSpan); ctx->SmmuVa = nullptr; }
+    if (ctx->VenusVa) { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->VenusVa), kActiveSocProfile.venusSpan);   ctx->VenusVa = nullptr; }
+    if (ctx->GccVa)   { MmUnmapIoSpace(const_cast<uint8_t*>(ctx->GccVa), kActiveSocProfile.gccSpan);       ctx->GccVa = nullptr; }
     ctx->Diag.flags &= ~EPIVENUS_FLAG_MMIO_MAPPED;
 }
 
@@ -266,11 +285,20 @@ bool RecordFirmwareError(DeviceContext* ctx, const MsgEventNotifyHdr& ev) noexce
     diag.lastEventId = ev.event_id;
     diag.lastEventData1 = ev.event_data1;
     diag.lastEventData2 = ev.event_data2;
+    DrainDebugQueue(ctx);
+    if (ctx->Dec.probingOptionalProp &&
+        ev.event_id == kEventSessionError &&
+        ev.shdr.session_id == ctx->Dec.sessionId &&
+        (ev.event_data1 == kErrSessionUnsupportedProperty ||
+         ev.event_data1 == kErrSessionUnsupportedSetting)) {
+        ctx->Dec.optionalPropRejected = true;
+        ctx->Dec.optionalPropError = ev.event_data1;
+        return true;
+    }
     diag.lastRawError = ev.event_data1;
     diag.lastNtStatus = static_cast<uint32_t>(STATUS_DEVICE_PROTOCOL_ERROR);
     ctx->Dec.sessionError = true;
     ctx->Dec.lastError = ev.event_data1;
-    DrainDebugQueue(ctx);
     return true;
 }
 
@@ -331,11 +359,12 @@ bool WaitHfiMsg(DeviceContext* ctx, uint32_t expectPktType, uint8_t* outPkt, uin
             KeMemoryBarrier();
             if (q->read_idx == q->write_idx) {
                 const auto now = PollBudget::Now();
+                const uint64_t quietSpan = ctx->Dec.probingOptionalProp ? 50000ULL : 20000ULL;
                 if (quietUntil && now >= quietUntil) return true;
-                if (!quietUntil) quietUntil = now + 20000ULL;
+                if (!quietUntil) quietUntil = now + quietSpan;
             }
         }
-    } while (budget.Pause());
+    } while (HasPendingMsg(ctx) || budget.Pause());
     SnapshotSfr(ctx);
     return false;
 }
@@ -422,7 +451,7 @@ void ShutdownVenusLocked(DeviceContext* ctx) noexcept {
     if (ctx->PasBooted) {
         ctx->Diag.lastStep = EPIVENUS_STEP_PAS_SHUTDOWN;
         VenusSmcCall smc{};
-        BuildPasShutdownSmc(kVenusPasId, smc);
+        BuildPasShutdownSmc(kActiveSocProfile.pasId, smc);
         uint32_t rawErr = 0U;
         if (!NT_SUCCESS(ctx->Tree.InvokeSip(smc, rawErr))) {
             ctx->Diag.lastRawError = rawErr;
@@ -595,7 +624,7 @@ bool ConfigureDecodeOutputPropsLocked(DeviceContext* ctx, uint32_t w, uint32_t h
 
     // 3. Compute Venus v6 (IRIS2_1) buffer requirements on host (hfi_plat_bufs_v6.c)
     //    NOTE: vpu20_1v.mbn hits Err_Fatal on HFI_CMD_SESSION_GET_PROPERTY(BUFFER_REQUIREMENTS).
-    CalcVenusV6DecBufReqs(d.codec, w, captureH, dpbCnt, true, 1U, outReqs);
+    CalcVenusV6DecBufReqs(d.codec, w, captureH, dpbCnt, true, kActiveSocProfile.numVppPipes, outReqs);
     for (uint32_t i = 0U; i < outReqs.count; ++i) {
         if (outReqs.items[i].type == kBufOutput && outReqs.items[i].size > d.dpbSize) {
             d.dpbSize = AlignUp(outReqs.items[i].size, 4096U);
@@ -702,8 +731,10 @@ bool HandleSequenceChangeLocked(DeviceContext* ctx, const ParsedSeqChange& sc) n
     }
     d.dpbCount = wantDpb;
 
+    const MEMORY_CACHING_TYPE opbCache = d.uncachedOpb ? MmWriteCombined : MmCached;
+    d.opbCached = (opbCache == MmCached);
     for (uint32_t i = 0U; i < wantOpb; ++i) {
-        if (!NT_SUCCESS(ctx->Smmu.AllocAndMap(d.opbSize, d.opbMaps[i]))) {
+        if (!NT_SUCCESS(ctx->Smmu.AllocAndMap(d.opbSize, d.opbMaps[i], opbCache))) {
             d.opbCount = i;
             d.sessionError = true;
             return false;
@@ -783,7 +814,8 @@ void PumpDecodeMessagesOnceLocked(DeviceContext* ctx) noexcept {
                         m.cropY       = (d.cropH > 0U) ? d.cropY : fbd->start_y_coord;
                         m.cropW       = (d.cropW > 0U) ? d.cropW : m.width;
                         m.cropH       = (d.cropH > 0U) ? d.cropH : m.height;
-                        m.timestampUs = (static_cast<uint64_t>(fbd->time_stamp_hi) << 32) | fbd->time_stamp_lo;
+                        const uint64_t fwTs = (static_cast<uint64_t>(fbd->time_stamp_hi) << 32) | fbd->time_stamp_lo;
+                        ResolveFrameTag(d, fwTs, m.timestampUs, m.userTag);
                         m.flags       = fbd->flags;
                         m.pictureType = fbd->picture_type;
                         m.offset      = fbd->offset;
@@ -864,8 +896,11 @@ void CloseDecodeSessionLocked(DeviceContext* ctx, bool sendHfiStop) noexcept {
 NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN& in, EPIVENUS_DEC_OPEN_OUT& out) noexcept {
     RtlZeroMemory(&out, sizeof(out));
     const uint32_t phase = in.flags & 3U;
+    constexpr uint32_t kAllowedOpenFlags =
+        EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG |
+        EPIVENUS_OPEN_FLAG_DECODE_ORDER | EPIVENUS_OPEN_FLAG_UNCACHED_OPB | 3U;
     if (in.abiVersion != EPIVENUS_ABI_VERSION || !OppAllowed(in.oppIndex, (in.flags & EPIVENUS_FORCE_OPP) != 0U) ||
-        (in.flags & ~(EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG | 3U)) ||
+        (in.flags & ~kAllowedOpenFlags) ||
         (in.codec && in.codec != kCodecH264 && in.codec != kCodecHevc &&
          in.codec != kCodecVp8 && in.codec != kCodecVp9 && in.codec != kCodecMpeg2)) {
         out.ntStatus = static_cast<uint32_t>(STATUS_INVALID_PARAMETER);
@@ -904,8 +939,25 @@ NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN&
     d.codec     = codec;
     d.width     = initW;
     d.height    = initH;
+    d.requestDecodeOrder = (in.flags & EPIVENUS_OPEN_FLAG_DECODE_ORDER) != 0U;
+    d.uncachedOpb        = (in.flags & EPIVENUS_OPEN_FLAG_UNCACHED_OPB) != 0U;
+    d.opbCached          = !d.uncachedOpb;
+    ResetInputTags(d);
     d.active    = true;
     ctx->Diag.flags |= EPIVENUS_FLAG_SESSION_OPEN;
+
+    auto fillOpenCaps = [&]() noexcept {
+        out.sessionId    = d.sessionId;
+        out.abiVersion   = EPIVENUS_ABI_VERSION;
+        out.decCodecMask = ctx->Diag.decCodecMask ? ctx->Diag.decCodecMask : kActiveSocProfile.decCodecMask;
+        out.maxWidth     = kActiveSocProfile.maxWidth;
+        out.maxHeight    = kActiveSocProfile.maxHeight;
+        out.flags        = 0U;
+        if (!d.decodeOrderFallback) out.flags |= EPIVENUS_OPEN_OUT_DECODE_ORDER_SUPPORTED;
+        if (d.decodeOrderActive)    out.flags |= EPIVENUS_OPEN_OUT_DECODE_ORDER_ACTIVE;
+        if (d.decodeOrderFallback)  out.flags |= EPIVENUS_OPEN_OUT_DECODE_ORDER_FALLBACK;
+        if (d.opbCached)            out.flags |= EPIVENUS_OPEN_OUT_OPB_CACHED;
+    };
 
     // 1. HFI_CMD_SYS_SESSION_INIT
     ctx->Diag.lastStep = EPIVENUS_STEP_DEC_INIT;
@@ -952,6 +1004,24 @@ NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN&
     // vdec_start_streaming acquires core 1 before vdec_start_output.
     BuildSessionSetProp1(p1, sid, kPropConfigVideoCoresUsage, 1U);
     if (!SendDecodeProperty(ctx, p1)) return failProps();
+    if (d.requestDecodeOrder) {
+        d.probingOptionalProp  = true;
+        d.optionalPropRejected = false;
+        d.optionalPropError    = 0U;
+        BuildSessionSetOutputOrder(p1, sid, kOutputOrderDecode);
+        const bool ok = SendDecodeProperty(ctx, p1);
+        d.probingOptionalProp = false;
+        if (d.sessionError) return failProps();
+        if (d.optionalPropRejected) {
+            d.decodeOrderActive   = false;
+            d.decodeOrderFallback = true;
+        } else if (!ok) {
+            return failProps();
+        } else {
+            d.decodeOrderActive   = true;
+            d.decodeOrderFallback = false;
+        }
+    }
     if (SupportsSufficientSeqChange(ctx->Diag.fwImageVersion)) {
         BuildSessionSetProp1(p1, sid, kPropParamVdecEnableSuffSeqChg, 1U);
         if (!SendDecodeProperty(ctx, p1)) return failProps();
@@ -965,7 +1035,7 @@ NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN&
     ParsedBufReqs reqs{};
     if (!ConfigureDecodeOutputPropsLocked(ctx, initW, initH, MinimumOutputCount(codec), MinimumOutputCount(codec), reqs)) return failProps();
 
-    out.sessionId = sid;
+    fillOpenCaps();
     if (phase == EPIVENUS_STOP_OPEN) return STATUS_SUCCESS;
 
     // 3. Register SCRATCH, SCRATCH_1, PERSIST_1 in Linux v6 order and allocate input staging.
@@ -1002,6 +1072,7 @@ NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN&
     }
 
     d.loaded = true;
+    fillOpenCaps();
     if (phase == EPIVENUS_STOP_LOAD) return STATUS_SUCCESS;
 
     // 5. HFI_CMD_SESSION_START
@@ -1026,10 +1097,11 @@ NTSTATUS OpenDecodeSessionLocked(DeviceContext* ctx, const EPIVENUS_DEC_OPEN_IN&
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
     d.started = true;
+    fillOpenCaps();
     if (phase == EPIVENUS_STOP_START) return STATUS_SUCCESS;
 
     const Nv12Geometry g = CalcNv12Linear(d.width, d.height);
-    out.sessionId  = d.sessionId;
+    fillOpenCaps();
     out.ntStatus   = 0U;
     out.width      = d.width;
     out.height     = d.height;
@@ -1068,9 +1140,11 @@ NTSTATUS SubmitDecodeInputLocked(DeviceContext* ctx, const EPIVENUS_DEC_SUBMIT_I
     }
 
     d.ebdReceived = false;
+    const bool pureEos = (hdr.dataBytes == 0U && (hdr.flags & kBufFlagEos) != 0U);
+    const uint64_t fwTs = pureEos ? hdr.timestampUs : RecordSubmitTag(d, hdr.timestampUs, hdr.userTag);
     SessionEmptyBufferCompressedPkt etb{};
     BuildSessionEtbDecoder(etb, d.sessionId, d.inputMap.Iova, kInputBufBytes, hdr.dataBytes,
-                           hdr.timestampUs, hdr.flags, d.inputTagSeq++);
+                           fwTs, hdr.flags, d.inputTagSeq++);
     if (!SendHfiCmd(ctx, &etb, true)) {
         out.ntStatus = static_cast<uint32_t>(STATUS_DEVICE_PROTOCOL_ERROR);
         out.failStep = EPIVENUS_STEP_DEC_ETB;
@@ -1078,13 +1152,17 @@ NTSTATUS SubmitDecodeInputLocked(DeviceContext* ctx, const EPIVENUS_DEC_SUBMIT_I
     }
 
     const uint32_t budgetMs = (hdr.timeoutMs > 0U && hdr.timeoutMs <= 10000U) ? hdr.timeoutMs : 1500U;
-    PollBudget budget(budgetMs);
+    const bool waitInitialReconfig =
+        !d.reconfigured && d.initialReconfigWaits == 0U &&
+        !(hdr.flags & (kBufFlagEos | kBufFlagCodecConfig));
+    PollBudget budget(budgetMs, true);
     do {
         PumpDecodeMessagesOnceLocked(ctx);
         if (d.sessionError) break;
-        if (d.ebdReceived && (d.reconfigured || (hdr.flags & kBufFlagEos) ||
+        if (d.ebdReceived && (!waitInitialReconfig || d.reconfigured ||
             PollBudget::Now() - budget.start >= 1500000ULL)) break;
-    } while (budget.Pause());
+    } while (HasPendingMsg(ctx) || budget.Pause());
+    if (waitInitialReconfig && d.ebdReceived) ++d.initialReconfigWaits;
 
     const Nv12Geometry g = CalcNv12Linear(d.width, d.height);
     out.ntStatus      = d.sessionError ? static_cast<uint32_t>(STATUS_DEVICE_PROTOCOL_ERROR)
@@ -1104,65 +1182,72 @@ NTSTATUS SubmitDecodeInputLocked(DeviceContext* ctx, const EPIVENUS_DEC_SUBMIT_I
 
 NTSTATUS DequeueDecodeOutputLocked(DeviceContext* ctx, const EPIVENUS_DEC_DEQUEUE_IN& in,
                                    uint8_t* outBuf, size_t outBufSize, size_t& outWritten) noexcept {
+    // METHOD_OUT_DIRECT maps user pages directly; stage header in kernel memory to avoid TOCTOU.
     outWritten = sizeof(EPIVENUS_DEC_DEQUEUE_OUT);
-    auto* out = reinterpret_cast<EPIVENUS_DEC_DEQUEUE_OUT*>(outBuf);
-    RtlZeroMemory(out, sizeof(*out));
+    EPIVENUS_DEC_DEQUEUE_OUT reply{};
     auto& d = ctx->Dec;
     if (!d.active || !d.started || in.sessionId != d.sessionId) {
-        out->ntStatus = static_cast<uint32_t>(STATUS_INVALID_HANDLE);
+        reply.ntStatus = static_cast<uint32_t>(STATUS_INVALID_HANDLE);
+        memcpy(outBuf, &reply, sizeof(reply));
         return STATUS_SUCCESS;
     }
 
     ctx->Diag.lastStep = EPIVENUS_STEP_DEC_FTB;
     const uint32_t budgetMs = (in.timeoutMs <= 5000U) ? in.timeoutMs : 5000U;
-    PollBudget budget(budgetMs);
+    PollBudget budget(budgetMs, true);
     do {
         PumpDecodeMessagesOnceLocked(ctx);
         if (d.readyCount || d.eosReached || d.sessionError) break;
-    } while (budget.Pause());
+    } while (HasPendingMsg(ctx) || budget.Pause());
 
-    out->rawError       = d.lastError;
-    out->eosReached     = DrainComplete(d) ? 1U : 0U;
-    out->readyRemaining = d.readyCount;
+    reply.rawError       = d.lastError;
+    reply.eosReached     = DrainComplete(d) ? 1U : 0U;
+    reply.readyRemaining = d.readyCount;
     if (d.sessionError) {
-        out->ntStatus = static_cast<uint32_t>(STATUS_DEVICE_PROTOCOL_ERROR);
+        reply.ntStatus = static_cast<uint32_t>(STATUS_DEVICE_PROTOCOL_ERROR);
+        memcpy(outBuf, &reply, sizeof(reply));
         return STATUS_SUCCESS;
     }
     if (d.readyCount == 0U) {
-        out->ntStatus = 0U;
-        out->hasFrame = 0U;
+        reply.ntStatus = 0U;
+        reply.hasFrame = 0U;
+        memcpy(outBuf, &reply, sizeof(reply));
         return STATUS_SUCCESS;
     }
 
     ReadyFrameMeta meta{};
     (void)PopReadyFrame(d, meta);
     const Nv12Geometry g = CalcNv12Linear(meta.width, meta.height);
-    const uint32_t payloadCap = static_cast<uint32_t>(outBufSize - sizeof(EPIVENUS_DEC_DEQUEUE_OUT));
+    const size_t availOut = outBufSize - sizeof(EPIVENUS_DEC_DEQUEUE_OUT);
+    const uint32_t payloadCap = (availOut > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(availOut);
     uint32_t copied = 0U;
     if (meta.opbSlot < d.opbCount && d.opbMaps[meta.opbSlot].Va != nullptr) {
-        KeMemoryBarrier();
+        // Invalidate stale/prefetched CPU cache lines after Venus DMA writes the FBD and before PackLinearNv12 reads.
+        smmu::InvalidateCachedMapping(d.opbMaps[meta.opbSlot]);
         copied = PackLinearNv12(d.opbMaps[meta.opbSlot].Va, d.opbMaps[meta.opbSlot].Size, meta.offset,
                                 g, in.packTightNv12 != 0U, outBuf + sizeof(EPIVENUS_DEC_DEQUEUE_OUT), payloadCap);
         d.opbReady[meta.opbSlot] = false;
         if (!d.eosReached) (void)QueueOpbSlotLocked(ctx, meta.opbSlot);
     }
 
-    out->ntStatus       = (copied > 0U) ? 0U : static_cast<uint32_t>(STATUS_BUFFER_TOO_SMALL);
-    out->hasFrame       = (copied > 0U) ? 1U : 0U;
-    out->width          = meta.width;
-    out->height         = meta.height;
-    out->yStride        = g.yStride;
-    out->yScanlines     = g.yScanlines;
-    out->cropX          = meta.cropX;
-    out->cropY          = meta.cropY;
-    out->cropW          = meta.cropW;
-    out->cropH          = meta.cropH;
-    out->timestampUs    = meta.timestampUs;
-    out->flags          = meta.flags;
-    out->pictureType    = meta.pictureType;
-    out->payloadBytes   = copied;
-    out->readyRemaining = d.readyCount;
-    outWritten          = sizeof(EPIVENUS_DEC_DEQUEUE_OUT) + copied;
+    reply.ntStatus       = (copied > 0U) ? 0U : static_cast<uint32_t>(STATUS_BUFFER_TOO_SMALL);
+    reply.hasFrame       = (copied > 0U) ? 1U : 0U;
+    reply.width          = meta.width;
+    reply.height         = meta.height;
+    reply.yStride        = g.yStride;
+    reply.yScanlines     = g.yScanlines;
+    reply.cropX          = meta.cropX;
+    reply.cropY          = meta.cropY;
+    reply.cropW          = meta.cropW;
+    reply.cropH          = meta.cropH;
+    reply.timestampUs    = meta.timestampUs;
+    reply.flags          = meta.flags;
+    reply.pictureType    = meta.pictureType;
+    reply.payloadBytes   = copied;
+    reply.readyRemaining = d.readyCount;
+    reply.userTag        = meta.userTag;
+    memcpy(outBuf, &reply, sizeof(reply));
+    outWritten           = sizeof(EPIVENUS_DEC_DEQUEUE_OUT) + copied;
     return STATUS_SUCCESS;
 }
 
@@ -1184,6 +1269,7 @@ NTSTATUS FlushDecodeSessionLocked(DeviceContext* ctx, uint32_t sessionId) noexce
     d.draining = false;
     d.eosReached = false;
     d.readyHead = d.readyTail = d.readyCount = 0U;
+    ResetInputTags(d);
     for (uint32_t i = 0U; i < d.dpbCount; ++i) {
         d.dpbQueued[i] = false;
         d.dpbHeldRef[i] = false;
@@ -1217,9 +1303,9 @@ NTSTATUS RunProbeLocked(DeviceContext* ctx, const EPIVENUS_PROBE_IN& req) noexce
 
     const uint32_t modeFlags = (req.flags != 0U) ? req.flags : EPIVENUS_PROBE_FULL_BOOT;
     const uint32_t oppIdx    = req.oppIndex;
-    const uint64_t fwAddr    = (req.fwCarveoutAddr != 0ULL) ? req.fwCarveoutAddr : kVenusCarveoutDefault;
-    const uint32_t fwSize    = (req.fwCarveoutSize != 0U) ? req.fwCarveoutSize : kVenusCarveoutSizeDef;
-    PCWSTR fwPath            = (req.fwPath[0] != L'\0') ? req.fwPath : kDefaultFwPath;
+    const uint64_t fwAddr    = (req.fwCarveoutAddr != 0ULL) ? req.fwCarveoutAddr : kActiveSocProfile.fwCarveoutDefault;
+    const uint32_t fwSize    = (req.fwCarveoutSize != 0U) ? req.fwCarveoutSize : kActiveSocProfile.fwCarveoutSizeDef;
+    PCWSTR fwPath            = (req.fwPath[0] != L'\0') ? req.fwPath : kActiveSocProfile.defaultFwPath;
 
     ctx->Diag.lastStep = EPIVENUS_STEP_MAP_MMIO;
     NTSTATUS st = EnsureMmioMapped(ctx);
@@ -1320,13 +1406,13 @@ NTSTATUS RunProbeLocked(DeviceContext* ctx, const EPIVENUS_PROBE_IN& req) noexce
 
     VenusSmcCall smc{};
     uint32_t rawErr = 0U;
-    (void)BuildPasInitImageSmc(kVenusPasId, mdtPa, smc);
+    (void)BuildPasInitImageSmc(kActiveSocProfile.pasId, mdtPa, smc);
     st = ctx->Tree.InvokeSip(smc, rawErr);
     MmFreeContiguousMemorySpecifyCache(mdtVa, mdtAllocBytes, MmWriteCombined);
     if (!NT_SUCCESS(st)) { ExFreePoolWithTag(elfBuf, kPoolTag); ctx->Diag.lastRawError = rawErr; ctx->Diag.lastNtStatus = static_cast<uint32_t>(st); ShutdownVenusLocked(ctx); return st; }
 
     ctx->Diag.lastStep = EPIVENUS_STEP_PAS_MEM_SETUP;
-    (void)BuildPasMemSetupSmc(kVenusPasId, fwAddr, fwSize, smc);
+    (void)BuildPasMemSetupSmc(kActiveSocProfile.pasId, fwAddr, fwSize, smc);
     st = ctx->Tree.InvokeSip(smc, rawErr);
     if (!NT_SUCCESS(st)) { ExFreePoolWithTag(elfBuf, kPoolTag); ctx->Diag.lastRawError = rawErr; ctx->Diag.lastNtStatus = static_cast<uint32_t>(st); ShutdownVenusLocked(ctx); return st; }
 
@@ -1344,7 +1430,7 @@ NTSTATUS RunProbeLocked(DeviceContext* ctx, const EPIVENUS_PROBE_IN& req) noexce
     if (!copied) { ctx->Diag.lastNtStatus = static_cast<uint32_t>(STATUS_INVALID_IMAGE_FORMAT); ShutdownVenusLocked(ctx); return STATUS_INVALID_IMAGE_FORMAT; }
 
     ctx->Diag.lastStep = EPIVENUS_STEP_PAS_AUTH;
-    BuildPasAuthResetSmc(kVenusPasId, smc);
+    BuildPasAuthResetSmc(kActiveSocProfile.pasId, smc);
     st = ctx->Tree.InvokeSip(smc, rawErr);
     if (!NT_SUCCESS(st)) { ctx->Diag.lastRawError = rawErr; ctx->Diag.lastNtStatus = static_cast<uint32_t>(st); ShutdownVenusLocked(ctx); return st; }
     ctx->PasBooted = true;
@@ -1468,6 +1554,30 @@ VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t outLen, size_
         *outBuf = ctx->Diag;
         WdfWaitLockRelease(ctx->HwLock);
         written = sizeof(EPIVENUS_DIAG_OUT);
+        st = STATUS_SUCCESS;
+        break;
+    }
+    case IOCTL_EPIVENUS_GET_INFO: {
+        if (outLen < sizeof(EPIVENUS_INFO_OUT)) { st = STATUS_BUFFER_TOO_SMALL; break; }
+        EPIVENUS_INFO_OUT* outBuf = nullptr;
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(EPIVENUS_INFO_OUT), reinterpret_cast<PVOID*>(&outBuf), nullptr);
+        if (!NT_SUCCESS(st)) break;
+        WdfWaitLockAcquire(ctx->HwLock, nullptr);
+        EPIVENUS_INFO_OUT info{};
+        info.abiVersion         = EPIVENUS_ABI_VERSION;
+        info.structSize         = sizeof(EPIVENUS_INFO_OUT);
+        info.supportedDecCodecs = ctx->Diag.decCodecMask ? ctx->Diag.decCodecMask : kActiveSocProfile.decCodecMask;
+        info.supportedEncCodecs = ctx->Diag.encCodecMask ? ctx->Diag.encCodecMask : kActiveSocProfile.encCodecMask;
+        info.maxWidth           = kActiveSocProfile.maxWidth;
+        info.maxHeight          = kActiveSocProfile.maxHeight;
+        info.capFlags           = EPIVENUS_CAP_DECODE_ORDER | EPIVENUS_CAP_CACHED_OPB |
+                                  EPIVENUS_CAP_DIRECT_DEQ | EPIVENUS_CAP_USER_TAG;
+        info.maxOppIndex        = kActiveSocProfile.maxOppIndex;
+        info.defaultOppIndex    = kActiveSocProfile.defaultOppIndex;
+        CopyCString(info.socName, sizeof(info.socName), kActiveSocProfile.name, strlen(kActiveSocProfile.name));
+        *outBuf = info;
+        WdfWaitLockRelease(ctx->HwLock);
+        written = sizeof(EPIVENUS_INFO_OUT);
         st = STATUS_SUCCESS;
         break;
     }
@@ -1642,12 +1752,21 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT devInit) {
     pnp.EvtDeviceD0Exit = EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(devInit, &pnp);
 
+    // Grant SYSTEM, Admins, Everyone, AppContainer (AC / S-1-15-2-1), and Restricted Code (RC)
+    // access so Chrome/Edge's sandboxed GPU process can open GUID_DEVINTERFACE_EPIVENUS.
+    // WdfDeviceInitAssignSDDLString requires a named device or FILE_AUTOGENERATED_DEVICE_NAME.
+    WdfDeviceInitSetCharacteristics(devInit, FILE_DEVICE_SECURE_OPEN | FILE_AUTOGENERATED_DEVICE_NAME, TRUE);
+    WdfDeviceInitSetDeviceClass(devInit, &kEpiVenusSecClassGuid);
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)(A;;GRGW;;;AC)(A;;GRGW;;;RC)");
+    NTSTATUS st = WdfDeviceInitAssignSDDLString(devInit, &sddl);
+    if (!NT_SUCCESS(st)) return st;
+
     WDF_OBJECT_ATTRIBUTES attrs{};
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DeviceContext);
     attrs.EvtCleanupCallback = EvtDeviceCleanup;
 
     WDFDEVICE dev = nullptr;
-    NTSTATUS st = WdfDeviceCreate(&devInit, &attrs, &dev);
+    st = WdfDeviceCreate(&devInit, &attrs, &dev);
     if (!NT_SUCCESS(st)) return st;
 
     auto* ctx = GetDevCtx(dev);
@@ -1663,6 +1782,9 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT devInit) {
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
     lockAttrs.ParentObject = dev;
     st = WdfWaitLockCreate(&lockAttrs, &ctx->HwLock);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = WdfDeviceCreateDeviceInterface(dev, &GUID_DEVINTERFACE_EPIVENUS, nullptr);
     if (!NT_SUCCESS(st)) return st;
 
     DECLARE_CONST_UNICODE_STRING(symName, L"\\DosDevices\\EpiVenus");

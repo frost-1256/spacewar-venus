@@ -71,6 +71,8 @@ constexpr uint32_t kSharedQSize       = 0x00300000U; // 3 MiB
 // 2. HFI v6 Constants (Commands, Messages, Properties, Buffers, Flags, Events)
 // ============================================================================
 constexpr uint32_t kErrNone                        = 0x0U;
+constexpr uint32_t kErrSessionUnsupportedProperty  = 0x1007U;
+constexpr uint32_t kErrSessionUnsupportedSetting   = 0x1008U;
 
 // Session domains
 constexpr uint32_t kSessionTypeEnc                 = 1U;
@@ -155,9 +157,13 @@ constexpr uint32_t kPropParamVdecPixelBitDepth     = 0x01003007U;
 constexpr uint32_t kPropParamVdecPicStruct         = 0x01003009U;
 constexpr uint32_t kPropParamVdecColourSpace       = 0x0100300AU;
 constexpr uint32_t kPropParamVdecEnableSuffSeqChg  = 0x0100300BU;
+constexpr uint32_t kPropParamVdecOutputOrder       = 0x01203005U;
 constexpr uint32_t kPropParamVdecDpbCounts         = 0x0120300EU;
 constexpr uint32_t kPropConfigVdecEntropy          = 0x01204004U;
 constexpr uint32_t kPropParamCropOffsets           = 0x0700000EU;
+
+constexpr uint32_t kOutputOrderDisplay             = 0x01000001U;
+constexpr uint32_t kOutputOrderDecode              = 0x01000002U;
 
 // Buffer Types (HFI v6)
 constexpr uint32_t kBufInput                       = 0x1U;
@@ -616,6 +622,9 @@ inline void BuildSessionGetProp(SessionGetPropertyPkt& p, uint32_t sid, uint32_t
 inline void BuildSessionSetProp1(SessionSetProp1U32Pkt& p, uint32_t sid, uint32_t prop, uint32_t v0) noexcept {
     p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;
     p.num_properties = 1U; p.property = prop; p.val0 = v0;
+}
+inline void BuildSessionSetOutputOrder(SessionSetProp1U32Pkt& p, uint32_t sid, uint32_t order) noexcept {
+    BuildSessionSetProp1(p, sid, kPropParamVdecOutputOrder, order);
 }
 inline void BuildSessionSetProp2(SessionSetProp2U32Pkt& p, uint32_t sid, uint32_t prop, uint32_t v0, uint32_t v1) noexcept {
     p.shdr.hdr.size = sizeof(p); p.shdr.hdr.pkt_type = kCmdSessionSetProperty; p.shdr.session_id = sid;

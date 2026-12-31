@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../core/venus_elf.hxx"
+#include "../core/venus_regs.hxx"
 
 namespace epi::venus::smmu {
 
@@ -16,8 +17,8 @@ constexpr GUID kIfaceGuid = {0xB7DDB2A6, 0x7C10, 0x4129, {0x81, 0xCC, 0x4B, 0xC5
 constexpr USHORT  kIfaceSize     = 0x190U;
 constexpr USHORT  kIfaceVersion  = 0U;
 constexpr ULONG   kIfaceTag      = 0x49554D4DU; // 'MMUI'
-constexpr ULONG   kVideoClientId = 0x04U;       // qcsmmu7325.inf 0\S2CB\0x04 (VIDEO)
-constexpr UCHAR   kVideoBankCb10 = 0x0AU;       // CB10 = S1_VIDEO_HLOS (SID 0x2180 / MASK 0x0020)
+constexpr ULONG   kVideoClientId = kActiveSocProfile.smmuClientId; // qcsmmu7325.inf 0\S2CB\0x04 (VIDEO)
+constexpr UCHAR   kVideoBankCb10 = kActiveSocProfile.smmuCbIndex;  // CB10 = S1_VIDEO_HLOS (SID 0x2180 / MASK 0x0020)
 constexpr ULONG   kMaxRecords    = 12U;
 constexpr ULONG64 kNoAddress     = 1ULL;
 constexpr ULONG64 kReserveUnit   = 0x4000ULL;
@@ -70,7 +71,17 @@ struct Mapping {
     uint32_t Size        = 0U;
     uint32_t Iova        = 0U;
     bool     Backed      = false;
+    bool     Cached      = false;
 };
+
+// ARM64 non-coherent DMA cache hygiene for MmCached mappings (e.g. OPB output buffers).
+inline void InvalidateCachedMapping(const Mapping& m) noexcept {
+    if (m.Cached && m.Mdl) {
+        KeMemoryBarrier();
+        KeFlushIoBuffers(m.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
+    }
+}
 
 class Cb10Client {
 public:
@@ -106,8 +117,9 @@ public:
         return STATUS_SUCCESS;
     }
 
-    // Allocates write-combined (< 4 GiB) pages and maps them into CB10 [0x25800000..0xE0000000).
-    NTSTATUS AllocAndMap(uint32_t sizeBytes, Mapping& out) noexcept {
+    // Allocates < 4 GiB pages (write-combined by default, or MmCached with explicit DMA cache hygiene)
+    // and maps them into CB10 [0x25800000..0xE0000000).
+    NTSTATUS AllocAndMap(uint32_t sizeBytes, Mapping& out, MEMORY_CACHING_TYPE cacheType = MmWriteCombined) noexcept {
         out = {};
         if (!m_active || !m_vcm || sizeBytes == 0U || sizeBytes > kVenusIovaSize) return STATUS_INVALID_DEVICE_STATE;
         const uint32_t aligned = (sizeBytes + static_cast<uint32_t>(kReserveUnit - 1ULL))
@@ -116,10 +128,10 @@ public:
         PHYSICAL_ADDRESS low{}, high{}, skip{};
         high.QuadPart = static_cast<LONGLONG>(kMaxPhysAddr32);
         PMDL mdl = MmAllocatePagesForMdlEx(
-            low, high, skip, aligned, MmWriteCombined,
+            low, high, skip, aligned, cacheType,
             MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_PREFER_CONTIGUOUS);
         if (!mdl) {
-            mdl = MmAllocatePagesForMdlEx(low, high, skip, aligned, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+            mdl = MmAllocatePagesForMdlEx(low, high, skip, aligned, cacheType, MM_ALLOCATE_FULLY_REQUIRED);
         }
         if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -131,6 +143,12 @@ public:
         }
         RtlZeroMemory(va, aligned);
         KeMemoryBarrier();
+        if (cacheType == MmCached) {
+            // Clean dirty CPU lines from RtlZeroMemory to PoC, then invalidate before Venus DMA writes.
+            KeFlushIoBuffers(mdl, FALSE, TRUE);
+            KeFlushIoBuffers(mdl, TRUE, TRUE);
+            KeMemoryBarrier();
+        }
 
         void* res = m_i.VcmReserve(m_vcm, aligned, kReserveFlags);
         if (!res) {
@@ -163,6 +181,7 @@ public:
         out.Size        = aligned;
         out.Iova        = static_cast<uint32_t>(da);
         out.Backed      = true;
+        out.Cached      = (cacheType == MmCached);
         return STATUS_SUCCESS;
     }
 
@@ -184,6 +203,7 @@ public:
             m.Va = nullptr;
             m.Iova = 0U;
             m.Size = 0U;
+            m.Cached = false;
         }
         return ok;
     }

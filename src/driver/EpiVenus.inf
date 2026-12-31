@@ -7,7 +7,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
-DriverVer   = 12/31/2026,1.0.0.12
+DriverVer   = 12/31/2026,1.0.0.13
 CatalogFile = epivenus.cat
 PnpLockdown = 1
 
@@ -31,6 +31,12 @@ CopyFiles = EpiVenus_CopyFiles
 
 [EpiVenus_CopyFiles]
 EpiVenus.sys
+
+[EpiVenus_Install.NT.HW]
+AddReg = EpiVenus_HW_AddReg
+
+[EpiVenus_HW_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)(A;;GRGW;;;AC)(A;;GRGW;;;RC)"
 
 [EpiVenus_Install.NT.Services]
 AddService = EpiVenus,0x00000002,EpiVenus_Service_Inst

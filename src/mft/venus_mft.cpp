@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "mft_win.hxx"
+#include <cfgmgr32.h>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -13,6 +14,166 @@ std::atomic<long> live{0};
 struct Lifetime {
     Lifetime() { ++live; }
     ~Lifetime() { --live; }
+};
+
+// Dynamically discover any VPU exposing GUID_DEVINTERFACE_EPIVENUS via cfgmgr32.dll
+// so EpiVenusMft.dll remains 100% SoC-agnostic and avoids hard link dependency on cfgmgr32.
+std::wstring discoverDevicePath() {
+    HMODULE cfg=LoadLibraryExW(L"cfgmgr32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!cfg) return L"\\\\.\\EpiVenus";
+    using FnSize=CONFIGRET(WINAPI*)(PULONG,LPGUID,DEVINSTID_W,ULONG);
+    using FnList=CONFIGRET(WINAPI*)(LPGUID,DEVINSTID_W,PZZWSTR,ULONG,ULONG);
+    FnSize getSize=nullptr;
+    FnList getList=nullptr;
+    FARPROC pSize=GetProcAddress(cfg,"CM_Get_Device_Interface_List_SizeW");
+    FARPROC pList=GetProcAddress(cfg,"CM_Get_Device_Interface_ListW");
+    std::wstring result=L"\\\\.\\EpiVenus";
+    if (pSize && pList) {
+        static_assert(sizeof(getSize)==sizeof(pSize) && sizeof(getList)==sizeof(pList));
+        memcpy(&getSize,&pSize,sizeof(getSize));
+        memcpy(&getList,&pList,sizeof(getList));
+        GUID iface=GUID_DEVINTERFACE_EPIVENUS;
+        ULONG len=0;
+        if (getSize(&len,&iface,nullptr,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)==CR_SUCCESS && len>1) {
+            std::vector<wchar_t> buf(len,L'\0');
+            if (getList(&iface,nullptr,buf.data(),len,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)==CR_SUCCESS && buf[0]) {
+                result.assign(buf.data());
+            }
+        }
+    }
+    FreeLibrary(cfg);
+    return result;
+}
+
+// Manages an IMFDXGIDeviceManager-backed pool of DXGI_FORMAT_NV12 ID3D11Texture2D outputs.
+class D3DOutputPool {
+    ComPtr<IMFDXGIDeviceManager> mgr;
+    HANDLE devHandle=nullptr;
+    UINT texW=0,texH=0;
+    ComPtr<ID3D11Texture2D> staging;
+    std::vector<ComPtr<ID3D11Texture2D>> pool;
+    static constexpr size_t kPoolCap=8U;
+
+    void releaseDeviceHandle() noexcept {
+        staging.Reset();
+        pool.clear();
+        texW=texH=0;
+        if (mgr && devHandle) {
+            (void)mgr->CloseDeviceHandle(devHandle);
+            devHandle=nullptr;
+        }
+    }
+    static bool isIdle(const ComPtr<ID3D11Texture2D>& t) noexcept {
+        if (!t) return false;
+        t.Get()->AddRef();
+        const ULONG rc=t.Get()->Release();
+        return rc==1U;
+    }
+    static bool deviceLost(HRESULT hr) noexcept {
+        return hr==DXGI_ERROR_DEVICE_REMOVED || hr==DXGI_ERROR_DEVICE_RESET ||
+               hr==MF_E_DXGI_NEW_VIDEO_DEVICE;
+    }
+    struct DeviceLock {
+        IMFDXGIDeviceManager* m=nullptr;
+        HANDLE h=nullptr;
+        ComPtr<ID3D11Device> dev;
+        DeviceLock(IMFDXGIDeviceManager* mgrIn,HANDLE hIn):m(mgrIn),h(hIn) {
+            check(m->LockDevice(h,IID_PPV_ARGS(&dev),TRUE));
+        }
+        ~DeviceLock() { if (m && h) (void)m->UnlockDevice(h,FALSE); }
+    };
+    ComPtr<ID3D11Texture2D> createOutputTex(ID3D11Device* dev,UINT w,UINT h) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=w; d.Height=h; d.MipLevels=1; d.ArraySize=1;
+        d.Format=DXGI_FORMAT_NV12;
+        d.SampleDesc.Count=1;
+        d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=D3D11_BIND_DECODER|D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> tex;
+        HRESULT hr=dev->CreateTexture2D(&d,nullptr,&tex);
+        if (hr==E_INVALIDARG) {
+            // Software/WARP devices reject D3D11_BIND_DECODER on NV12; fall back to SRV-only.
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            hr=dev->CreateTexture2D(&d,nullptr,&tex);
+        }
+        check(hr);
+        return tex;
+    }
+    void ensureStaging(ID3D11Device* dev,UINT w,UINT h) {
+        if (staging && texW==w && texH==h) return;
+        staging.Reset();
+        pool.clear();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=w; d.Height=h; d.MipLevels=1; d.ArraySize=1;
+        d.Format=DXGI_FORMAT_NV12;
+        d.SampleDesc.Count=1;
+        d.Usage=D3D11_USAGE_STAGING;
+        d.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        check(dev->CreateTexture2D(&d,nullptr,&staging));
+        texW=w; texH=h;
+    }
+    ComPtr<ID3D11Texture2D> acquireOutput(ID3D11Device* dev,UINT w,UINT h) {
+        for (auto& t : pool) {
+            if (isIdle(t)) return t;
+        }
+        auto tex=createOutputTex(dev,w,h);
+        if (pool.size()<kPoolCap) pool.push_back(tex);
+        return tex;
+    }
+public:
+    ~D3DOutputPool() { releaseDeviceHandle(); }
+    bool active() const noexcept { return mgr!=nullptr; }
+    void setManager(ComPtr<IMFDXGIDeviceManager> next) {
+        if (mgr.Get()==next.Get()) return;
+        releaseDeviceHandle();
+        mgr=std::move(next);
+    }
+    void clearPool() noexcept {
+        staging.Reset();
+        pool.clear();
+        texW=texH=0;
+    }
+    ComPtr<IMFSample> makeSample(const BYTE* tightNv12,Geometry g,Timing t) {
+        if (!mgr) throw E_UNEXPECTED;
+        if (!g.valid()) throw MF_E_INVALIDMEDIATYPE;
+        for (unsigned attempt=0;attempt<2;++attempt) {
+            try {
+                if (!devHandle) check(mgr->OpenDeviceHandle(&devHandle));
+                DeviceLock lock(mgr.Get(),devHandle);
+                ComPtr<ID3D11DeviceContext> ctx;
+                lock.dev->GetImmediateContext(&ctx);
+                if (!ctx) throw E_FAIL;
+                ensureStaging(lock.dev.Get(),g.w,g.h);
+                auto dst=acquireOutput(lock.dev.Get(),g.w,g.h);
+                D3D11_MAPPED_SUBRESOURCE map{};
+                check(ctx->Map(staging.Get(),0,D3D11_MAP_WRITE,0,&map));
+                const bool copied=CopyNv12Strided(tightNv12,g.w,g.h,static_cast<uint8_t*>(map.pData),
+                                                  map.RowPitch,map.RowPitch*(g.h+g.h/2U));
+                ctx->Unmap(staging.Get(),0);
+                if (!copied) throw MF_E_BUFFERTOOSMALL;
+                ctx->CopyResource(dst.Get(),staging.Get());
+                ComPtr<IMFMediaBuffer> buf;
+                check(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D),dst.Get(),0,FALSE,&buf));
+                DWORD contLen=g.bytes();
+                ComPtr<IMF2DBuffer> buf2d;
+                if (SUCCEEDED(buf.As(&buf2d))) (void)buf2d->GetContiguousLength(&contLen);
+                check(buf->SetCurrentLength(contLen));
+                ComPtr<IMFSample> sample;
+                check(MFCreateSample(&sample));
+                check(sample->AddBuffer(buf.Get()));
+                check(sample->SetSampleTime(t.pts));
+                check(sample->SetSampleDuration(t.duration));
+                return sample;
+            } catch (HRESULT hr) {
+                if (attempt==0 && deviceLost(hr)) {
+                    releaseDeviceHandle();
+                    continue;
+                }
+                throw;
+            }
+        }
+        throw E_FAIL;
+    }
 };
 
 // Only the worker touches this object. No lock spans a kernel request.
@@ -40,13 +201,25 @@ public:
     }
     void open(Codec c,Geometry g) {
         if (opened()) return;
-        file=CreateFileW(L"\\\\.\\EpiVenus",GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        const std::wstring path=discoverDevicePath();
+        file=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        if (file==INVALID_HANDLE_VALUE && path!=L"\\\\.\\EpiVenus") {
+            file=CreateFileW(L"\\\\.\\EpiVenus",GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        }
         if (file==INVALID_HANDLE_VALUE) throw winerr();
-        EPIVENUS_DIAG_OUT diag{};
-        if (ioctl(IOCTL_EPIVENUS_GET_DIAG,nullptr,0,&diag,sizeof(diag))<sizeof(diag) ||
-            diag.abiVersion!=EPIVENUS_ABI_VERSION) throw HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
-        for (uint32_t opp : {1U,0U}) {
-            EPIVENUS_DEC_OPEN_IN in{EPIVENUS_ABI_VERSION,codecs[static_cast<unsigned>(c)],g.w,g.h,opp,0};
+        EPIVENUS_INFO_OUT info{};
+        if (ioctl(IOCTL_EPIVENUS_GET_INFO,nullptr,0,&info,sizeof(info))<sizeof(info) ||
+            info.abiVersion!=EPIVENUS_ABI_VERSION) throw HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+        const uint32_t codecId=codecs[static_cast<unsigned>(c)];
+        if (info.supportedDecCodecs && !(info.supportedDecCodecs & codecId)) throw MF_E_INVALIDMEDIATYPE;
+        if ((info.maxWidth && g.w>info.maxWidth) || (info.maxHeight && g.h>info.maxHeight))
+            throw MF_E_INVALIDMEDIATYPE;
+        std::vector<uint32_t> opps;
+        if (info.maxOppIndex>=1U) opps.push_back(1U);
+        if (opps.empty() || opps.back()!=info.defaultOppIndex) opps.push_back(info.defaultOppIndex);
+        for (size_t idx=0;idx<opps.size();++idx) {
+            const uint32_t opp=opps[idx];
+            EPIVENUS_DEC_OPEN_IN in{EPIVENUS_ABI_VERSION,codecId,g.w,g.h,opp,0};
             EPIVENUS_DEC_OPEN_OUT out{};
             DWORD got=0;
             HRESULT hr=boundary([&] {
@@ -57,7 +230,7 @@ public:
                 sid=out.sessionId;
                 break;
             }
-            if (!opp) {
+            if (idx+1==opps.size()) {
                 check(hr);
                 throw out.ntStatus?HRESULT_FROM_NT(out.ntStatus):E_FAIL;
             }
@@ -70,15 +243,15 @@ public:
         ioctl(IOCTL_EPIVENUS_DEC_FLUSH,&id,sizeof(id));
     }
     uint32_t submit(const Bytes& au,uint64_t tag,bool eos) {
-        EPIVENUS_DEC_SUBMIT_IN in{sid,eos?EPIVENUS_FRAME_EOS:0U,tag,static_cast<uint32_t>(au.size()),2000};
+        EPIVENUS_DEC_SUBMIT_IN in{sid,eos?EPIVENUS_FRAME_EOS:0U,tag,static_cast<uint32_t>(au.size()),2000,0ULL};
         Bytes packet(sizeof(in)+au.size());
         memcpy(packet.data(),&in,sizeof(in));
         if (!au.empty()) memcpy(packet.data()+sizeof(in),au.data(),au.size());
         EPIVENUS_DEC_SUBMIT_OUT out{};
         if (ioctl(IOCTL_EPIVENUS_DEC_SUBMIT,packet.data(),static_cast<DWORD>(packet.size()),&out,sizeof(out))!=sizeof(out)) throw E_FAIL;
         if (out.ntStatus) throw HRESULT_FROM_NT(out.ntStatus);
-        // METHOD_BUFFERED allocates the requested output size in the kernel.
-        // Size it to the current surface, including the sequence-change result.
+        // METHOD_OUT_DIRECT pins the caller buffer directly via MDL (no kernel pool copy).
+        // Size it tightly to the current surface, including the sequence-change result.
         if (!out.nv12Size || out.nv12Size>16U*1024U*1024U) throw MF_E_INVALIDMEDIATYPE;
         rx.resize(sizeof(EPIVENUS_DEC_DEQUEUE_OUT)+out.nv12Size);
         return out.readyFrames;
@@ -105,14 +278,21 @@ struct Job {
     explicit Job(Op kind):op(kind) {}
 };
 
+struct OutputItem {
+    ComPtr<IMFSample> sample;
+    Geometry geom{};
+};
+
 class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public IMFShutdown {
     Lifetime lifetime;
     std::atomic<ULONG> refs{1};
-    ComPtr<IMFAttributes> attrs;
+    ComPtr<IMFAttributes> attrs,outputAttrs;
     ComPtr<IMFMediaEventQueue> queue;
     ComPtr<IMFMediaType> input,output;
-    ComPtr<IMFSample> sample;
+    std::deque<OutputItem> outputQueue;
+    D3DOutputPool d3dPool;
     Geometry geometry{};
+    UINT32 outputStride=0;
     UINT32 rate=30,den=1;
     int64_t nextPTS=0,duration=333333;
     Converter converter;
@@ -150,18 +330,29 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
     bool deliver(Device& dev,const EPIVENUS_DEC_DEQUEUE_OUT& f,Timing t,uint64_t id) {
         Geometry g{f.width,f.height,f.cropX,f.cropY,f.cropW?f.cropW:f.width,f.cropH?f.cropH:f.height};
         if (!g.valid() || f.payloadBytes!=g.bytes()) throw MF_E_INVALIDMEDIATYPE;
-        auto frame=makeSample(dev.data(),f.payloadBytes,t);
-        Lock l(mutex);
-        if (cancelled(id)) return false;
-        bool changed=!(g==geometry);
-        if (changed) { geometry=g; output.Reset(); discontinuity=true; }
-        if (discontinuity) { check(frame->SetUINT32(MFSampleExtension_Discontinuity,TRUE)); discontinuity=false; }
-        sample=std::move(frame);
-        flow.publish(changed);
-        dispatch();
-        // Single output credit bounds RAM and preserves format and drain ordering.
-        cv.wait(l,[&]{return cancelled(id) || !flow.output;});
-        return !cancelled(id);
+        ComPtr<IMFSample> frame;
+        {
+            Lock l(mutex);
+            if (cancelled(id)) return false;
+            cv.wait(l,[&]{ return cancelled(id) || outputQueue.size()<kMaxQueuedOutputs; });
+            if (cancelled(id)) return false;
+            const bool useD3d=d3dPool.active();
+            const UINT32 cpuStride=(g==geometry && outputStride>=g.w)?outputStride:g.w;
+            if (useD3d) {
+                // Keep D3D11 allocation/upload serialized with SetManager under mutex.
+                frame=d3dPool.makeSample(dev.data(),g,t);
+            } else {
+                l.unlock();
+                frame=makeNv12Sample(dev.data(),g,cpuStride,t);
+                l.lock();
+                if (cancelled(id)) return false;
+            }
+            if (discontinuity) { check(frame->SetUINT32(MFSampleExtension_Discontinuity,TRUE)); discontinuity=false; }
+            outputQueue.push_back({std::move(frame),g});
+            flow.publish();
+            dispatch();
+        }
+        return true;
     }
     void work(Device& dev,Tracker& tracker,const Job& job,uint64_t id,Codec codec,Geometry g) {
         if (job.op==Op::Close || job.op==Op::Flush) {
@@ -180,7 +371,7 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
         if (!dev.opened()) return;
         if (!drain && !fallback.duration) fallback=job.time;
         const auto ready=dev.submit(job.bytes,drain?0:tracker.add(job.time),drain);
-        // Match epivenusctl: skip the full-surface buffered IOCTL on an empty submit.
+        // Match epivenusctl: skip the dequeue IOCTL on an empty submit.
         if (!drain && !ready) return;
         uint32_t timeoutMs=0;
         ULONGLONG emptySince=0;
@@ -204,7 +395,13 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
                 timeoutMs=10;
             }
         }
-        if (drain) { tracker.entries.clear(); fallback={}; check(dev.close()); }
+        if (drain) {
+            // Ensure all buffered outputs are consumed before emitting METransformDrainComplete.
+            Lock l(mutex);
+            cv.wait(l,[&]{ return cancelled(id) || outputQueue.empty(); });
+            l.unlock();
+            tracker.entries.clear(); fallback={}; check(dev.close());
+        }
     }
     void run() {
         const auto co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -229,12 +426,13 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
                 resetting=false; resetResult=hr; failed=hr; cv.notify_all(); continue;
             }
             if (SUCCEEDED(hr)) hr=boundary([&] {
-                if (job.op==Op::Drain) flow.complete();
-                else if (jobs.empty()) flow.need();
+                if (job.op==Op::Input) flow.inputDone();
+                else if (job.op==Op::Drain) flow.complete();
                 dispatch(); return S_OK;
             });
             if (FAILED(hr)) {
-                failed=hr; jobs.clear(); flow.reset(); sample.Reset();
+                failed=hr; jobs.clear(); flow.reset(); outputQueue.clear();
+                cv.notify_all();
                 queue->QueueEventParamVar(MEError,GUID_NULL,hr,nullptr);
             }
         }
@@ -243,7 +441,7 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
         if (SUCCEEDED(co)) CoUninitialize();
     }
     HRESULT reset(Lock& l,Op op) {
-        ++generation; jobs.clear(); flow.reset(); sample.Reset();
+        ++generation; jobs.clear(); flow.reset(); outputQueue.clear();
         converter.pending=true; nextPTS=0; discontinuity=true;
         jobs.emplace_back(op);
         resetting=true; cv.notify_all();
@@ -253,12 +451,15 @@ class Decoder final : public IMFTransform, public IMFMediaEventGenerator, public
     ~Decoder() { Shutdown(); }
 public:
     Decoder() {
-        check(MFCreateAttributes(&attrs,6));
+        check(MFCreateAttributes(&attrs,8));
         check(attrs->SetUINT32(MF_TRANSFORM_ASYNC,TRUE));
         check(attrs->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE,TRUE));
+        check(attrs->SetUINT32(MF_SA_D3D11_AWARE,TRUE));
         check(attrs->SetString(MFT_ENUM_HARDWARE_URL_Attribute,L"EpiVenus"));
         check(attrs->SetString(MFT_FRIENDLY_NAME_Attribute,name));
         check(attrs->SetGUID(MFT_TRANSFORM_CLSID_Attribute,CLSID_EpiVenusVideoDecoder));
+        check(MFCreateAttributes(&outputAttrs,2));
+        check(outputAttrs->SetUINT32(MF_SA_D3D11_BINDFLAGS,D3D11_BIND_DECODER|D3D11_BIND_SHADER_RESOURCE));
         check(MFCreateEventQueue(&queue));
         thread=std::thread([this] {
             const HRESULT hr=boundary([&] { run(); return S_OK; });
@@ -282,7 +483,7 @@ public:
     STDMETHODIMP_(ULONG) Release() override { auto n=--refs; if (!n) delete this; return n; }
     STDMETHODIMP Shutdown() override {
         std::lock_guard<std::mutex> guard(control);
-        { Lock l(mutex); if (!thread.joinable()) return S_OK; stop=true; jobs.clear(); sample.Reset(); cv.notify_all(); }
+        { Lock l(mutex); if (!thread.joinable()) return S_OK; stop=true; jobs.clear(); outputQueue.clear(); d3dPool.setManager(nullptr); cv.notify_all(); }
         if (thread.joinable()) thread.join();
         return queue->Shutdown();
     }
@@ -309,7 +510,10 @@ public:
     STDMETHODIMP GetStreamIDs(DWORD,DWORD*,DWORD,DWORD*) override { return E_NOTIMPL; }
     STDMETHODIMP GetAttributes(IMFAttributes** p) override { return p?attrs.CopyTo(p):E_POINTER; }
     STDMETHODIMP GetInputStreamAttributes(DWORD,IMFAttributes**) override { return E_NOTIMPL; }
-    STDMETHODIMP GetOutputStreamAttributes(DWORD,IMFAttributes**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetOutputStreamAttributes(DWORD id,IMFAttributes** p) override {
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        return p?outputAttrs.CopyTo(p):E_POINTER;
+    }
     STDMETHODIMP DeleteInputStream(DWORD) override { return E_NOTIMPL; }
     STDMETHODIMP AddInputStreams(DWORD,DWORD*) override { return E_NOTIMPL; }
     STDMETHODIMP SetOutputBounds(LONGLONG,LONGLONG) override { return E_NOTIMPL; }
@@ -326,7 +530,7 @@ public:
         Lock l(mutex);
         *p={}; p->dwFlags=MFT_OUTPUT_STREAM_WHOLE_SAMPLES|MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER|
             MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE|MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
-        p->cbSize=geometry.bytes(); return S_OK;
+        p->cbSize=geometry.bytesForStride(outputStride>=geometry.w?outputStride:geometry.w); return S_OK;
     }
     STDMETHODIMP GetInputAvailableType(DWORD id,DWORD index,IMFMediaType** p) override {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
@@ -365,7 +569,7 @@ public:
             std::lock_guard<std::mutex> guard(control);
             Lock l(mutex);
             if (stop) return MF_E_SHUTDOWN;
-            if (busy || !jobs.empty() || flow.output || flow.draining) return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING;
+            if (busy || !jobs.empty() || !outputQueue.empty() || flow.draining) return MF_E_TRANSFORM_CANNOT_CHANGE_MEDIATYPE_WHILE_PROCESSING;
             Converter config;
             Geometry g{};
             ComPtr<IMFMediaType> copy;
@@ -373,21 +577,25 @@ public:
             if (mt) {
                 GUID major{},sub{};
                 UINT32 size=0;
+                Codec c=Codec::H264;
                 if (FAILED(mt->GetGUID(MF_MT_MAJOR_TYPE,&major)) || major!=MFMediaType_Video ||
                     FAILED(mt->GetGUID(MF_MT_SUBTYPE,&sub)) ||
-                    FAILED(MFGetAttributeSize(mt,MF_MT_FRAME_SIZE,&g.w,&g.h))) return MF_E_INVALIDMEDIATYPE;
+                    FAILED(MFGetAttributeSize(mt,MF_MT_FRAME_SIZE,&g.w,&g.h)) ||
+                    !matchInputCodec(sub,c)) return MF_E_INVALIDMEDIATYPE;
                 g.cw=g.w; g.ch=g.h;
                 if (!g.valid() || g.w<128 || g.h<96) return MF_E_INVALIDMEDIATYPE;
-                unsigned i=0;
-                while (i<3 && sub!=subtypes[i]) ++i;
-                if (i==3) return MF_E_INVALIDMEDIATYPE;
-                Bytes extra;
+                Bytes seqHdr,userData;
                 if (SUCCEEDED(mt->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size)) && size) {
                     if (size>maxAU) return MF_E_INVALIDMEDIATYPE;
-                    extra.resize(size);
-                    check(mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,extra.data(),size,nullptr));
+                    seqHdr.resize(size);
+                    check(mt->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,seqHdr.data(),size,nullptr));
                 }
-                if (!config.configure(static_cast<Codec>(i),extra)) return MF_E_INVALIDMEDIATYPE;
+                if (seqHdr.empty() && SUCCEEDED(mt->GetBlobSize(MF_MT_USER_DATA,&size)) && size) {
+                    if (size>maxAU) return MF_E_INVALIDMEDIATYPE;
+                    userData.resize(size);
+                    check(mt->GetBlob(MF_MT_USER_DATA,userData.data(),size,nullptr));
+                }
+                if (!config.configure(c,SelectExtradataBlob(seqHdr,userData))) return MF_E_INVALIDMEDIATYPE;
                 if (FAILED(MFGetAttributeRatio(mt,MF_MT_FRAME_RATE,&num,&div)) || !num || !div) { num=30; div=1; }
                 check(MFCreateMediaType(&copy));
                 check(mt->CopyAllItems(copy.Get()));
@@ -395,7 +603,7 @@ public:
             if (flags) return S_OK;
             if (input) check(reset(l,Op::Close));
             input=std::move(copy); output.Reset(); converter=std::move(config);
-            geometry=g; rate=num; den=div; duration=std::max<int64_t>(1,10000000LL*div/num);
+            geometry=g; outputStride=g.w; rate=num; den=div; duration=std::max<int64_t>(1,10000000LL*div/num);
             return S_OK;
         });
     }
@@ -411,13 +619,17 @@ public:
             UINT32 w=0,h=0;
             if (FAILED(mt->GetGUID(MF_MT_MAJOR_TYPE,&major)) || major!=MFMediaType_Video ||
                 FAILED(mt->GetGUID(MF_MT_SUBTYPE,&sub)) || sub!=MFVideoFormat_NV12 ||
-                FAILED(MFGetAttributeSize(mt,MF_MT_FRAME_SIZE,&w,&h)) || w!=geometry.w || h!=geometry.h ||
-                MFGetAttributeUINT32(mt,MF_MT_DEFAULT_STRIDE,w)!=w ||
-                MFGetAttributeUINT32(mt,MF_MT_SAMPLE_SIZE,geometry.bytes())!=geometry.bytes())
+                FAILED(MFGetAttributeSize(mt,MF_MT_FRAME_SIZE,&w,&h)) || w!=geometry.w || h!=geometry.h)
                 return MF_E_INVALIDMEDIATYPE;
+            const UINT32 stride=MFGetAttributeUINT32(mt,MF_MT_DEFAULT_STRIDE,w);
+            const UINT32 minBytes=geometry.bytesForStride(stride);
+            const UINT32 sampleSize=MFGetAttributeUINT32(mt,MF_MT_SAMPLE_SIZE,0);
+            if (!minBytes || (sampleSize && sampleSize<minBytes)) return MF_E_INVALIDMEDIATYPE;
             if (!flags) {
-                output=nv12Type(geometry,rate,den);
+                outputStride=stride;
+                output=nv12Type(geometry,rate,den,stride);
                 flow.renegotiated(); dispatch();
+                cv.notify_all();
             }
             return S_OK;
         });
@@ -425,11 +637,11 @@ public:
     STDMETHODIMP GetInputStatus(DWORD id,DWORD* p) override {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!p) return E_POINTER;
-        Lock l(mutex); *p=flow.credit?MFT_INPUT_STATUS_ACCEPT_DATA:0; return S_OK;
+        Lock l(mutex); *p=flow.hasCredit()?MFT_INPUT_STATUS_ACCEPT_DATA:0; return S_OK;
     }
     STDMETHODIMP GetOutputStatus(DWORD* p) override {
         if (!p) return E_POINTER;
-        Lock l(mutex); *p=flow.output?MFT_OUTPUT_STATUS_SAMPLE_READY:0; return S_OK;
+        Lock l(mutex); *p=flow.hasOutput()?MFT_OUTPUT_STATUS_SAMPLE_READY:0; return S_OK;
     }
     STDMETHODIMP ProcessMessage(MFT_MESSAGE_TYPE msg,ULONG_PTR param) override {
         return boundary([&]() -> HRESULT {
@@ -456,7 +668,17 @@ public:
             case MFT_MESSAGE_NOTIFY_RELEASE_RESOURCES: return reset(l,Op::Close);
             case MFT_MESSAGE_COMMAND_MARKER:
                 jobs.emplace_back(Op::Marker); jobs.back().marker=param; cv.notify_all(); return S_OK;
-            case MFT_MESSAGE_SET_D3D_MANAGER: return E_NOTIMPL;
+            case MFT_MESSAGE_SET_D3D_MANAGER: {
+                if (!param) {
+                    d3dPool.setManager(nullptr);
+                    return S_OK;
+                }
+                ComPtr<IMFDXGIDeviceManager> mgr;
+                HRESULT hr=reinterpret_cast<IUnknown*>(param)->QueryInterface(IID_PPV_ARGS(&mgr));
+                if (FAILED(hr)) return hr;
+                d3dPool.setManager(std::move(mgr));
+                return S_OK;
+            }
             default: return S_OK;
             }
         });
@@ -471,7 +693,7 @@ public:
             if (stop) return MF_E_SHUTDOWN;
             if (!input || !output) return MF_E_TRANSFORM_TYPE_NOT_SET;
             check(failed);
-            if (resetting || !flow.credit) return MF_E_NOTACCEPTING;
+            if (resetting || !flow.hasCredit()) return MF_E_NOTACCEPTING;
             Job j(Op::Input);
             if (FAILED(src->GetSampleTime(&j.time.pts))) j.time.pts=nextPTS;
             if (FAILED(src->GetSampleDuration(&j.time.duration)) || j.time.duration<=0) j.time.duration=duration;
@@ -487,7 +709,9 @@ public:
                 return MF_E_INVALID_STREAM_DATA;
             nextPTS=j.time.pts+j.time.duration;
             jobs.push_back(std::move(j));
-            flow.accept(); cv.notify_all(); return S_OK;
+            (void)flow.accept();
+            dispatch();
+            cv.notify_all(); return S_OK;
         });
     }
     STDMETHODIMP ProcessOutput(DWORD flags,DWORD count,MFT_OUTPUT_DATA_BUFFER* b,DWORD* status) override {
@@ -501,9 +725,24 @@ public:
             b->dwStatus=MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
             return MF_E_TRANSFORM_STREAM_CHANGE;
         }
+        if (outputQueue.empty()) return E_UNEXPECTED;
+        auto& front=outputQueue.front();
+        if (!(front.geom==geometry)) {
+            geometry=front.geom;
+            outputStride=geometry.w;
+            output.Reset();
+            discontinuity=true;
+            flow.beginChange();
+            b->dwStatus=MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
+        }
         if (!output) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (!flow.output || !sample) return E_UNEXPECTED;
-        b->pSample=sample.Detach(); flow.output=false; cv.notify_all(); return S_OK;
+        b->pSample=front.sample.Detach();
+        outputQueue.pop_front();
+        flow.outputTaken();
+        dispatch();
+        cv.notify_all();
+        return S_OK;
     }
 };
 

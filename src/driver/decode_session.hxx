@@ -26,7 +26,15 @@ constexpr uint32_t kDpbTagBase = 32U; // Linux ida_alloc_min(VB2_MAX_FRAME)
 constexpr uint32_t kMaxDpbBufs      = 24U;
 constexpr uint32_t kMaxOpbBufs      = 20U;
 constexpr uint32_t kReadyFifoCap    = 24U;
+constexpr uint32_t kMaxTagEntries   = 64U;
 constexpr uint32_t kInputBufBytes   = 0x00200000U; // 2 MiB max single Annex-B AU
+
+struct InputTagEntry {
+    bool     valid       = false;
+    uint64_t fwToken     = 0ULL;
+    uint64_t timestampUs = 0ULL;
+    uint64_t userTag     = 0ULL;
+};
 
 struct InternalBufSlot {
     uint32_t      registeredSize = 0U;
@@ -43,6 +51,7 @@ struct ReadyFrameMeta {
     uint32_t cropW       = 0U;
     uint32_t cropH       = 0U;
     uint64_t timestampUs = 0ULL;
+    uint64_t userTag     = 0ULL;
     uint32_t flags       = 0U;
     uint32_t pictureType = 0U;
     uint32_t offset      = 0U;
@@ -76,6 +85,18 @@ struct DecodeSession {
     uint32_t lastError      = 0U;
     uint32_t inputTagSeq    = 1U;
     bool     ebdReceived    = false;
+    bool     uncachedOpb    = false;
+    bool     opbCached      = false;
+    bool     requestDecodeOrder   = false;
+    bool     decodeOrderActive    = false;
+    bool     decodeOrderFallback  = false;
+    bool     probingOptionalProp  = false;
+    bool     optionalPropRejected = false;
+    uint32_t optionalPropError    = 0U;
+    uint32_t initialReconfigWaits = 0U;
+    uint64_t nextFwToken          = 1ULL;
+    uint32_t tagWritePos          = 0U;
+    InputTagEntry tagTable[kMaxTagEntries]{};
 
     smmu::Mapping   inputMap{};
     InternalBufSlot intBufs[kMaxInternalBufs]{};
@@ -127,6 +148,39 @@ inline bool ReleaseReference(DecodeSession& s, const EventReleaseBufferRefData& 
     return !s.eosReached;
 }
 
+inline void ResetInputTags(DecodeSession& s) noexcept {
+    memset(s.tagTable, 0, sizeof(s.tagTable));
+    s.tagWritePos = 0U;
+    s.nextFwToken = 1ULL;
+}
+
+inline uint64_t RecordSubmitTag(DecodeSession& s, uint64_t timestampUs, uint64_t userTag) noexcept {
+    if (s.nextFwToken == 0ULL) s.nextFwToken = 1ULL;
+    const uint64_t tok = s.nextFwToken++;
+    auto& e = s.tagTable[s.tagWritePos];
+    e.valid       = true;
+    e.fwToken     = tok;
+    e.timestampUs = timestampUs;
+    e.userTag     = userTag;
+    s.tagWritePos = (s.tagWritePos + 1U) % kMaxTagEntries;
+    return tok;
+}
+
+inline void ResolveFrameTag(DecodeSession& s, uint64_t fwToken,
+                            uint64_t& outTimestampUs, uint64_t& outUserTag) noexcept {
+    for (uint32_t i = 0U; i < kMaxTagEntries; ++i) {
+        auto& e = s.tagTable[i];
+        if (e.valid && e.fwToken == fwToken) {
+            outTimestampUs = e.timestampUs;
+            outUserTag     = e.userTag;
+            e.valid        = false;
+            return;
+        }
+    }
+    outTimestampUs = fwToken;
+    outUserTag     = 0ULL;
+}
+
 inline bool DrainComplete(const DecodeSession& s) noexcept {
     return s.eosReached && !s.readyCount;
 }
@@ -173,13 +227,21 @@ inline uint32_t PackLinearNv12(const uint8_t* srcBase, uint32_t srcSize, uint32_
     if (g.yPlaneBytes + g.uvStride * uvH > avail) return 0U;
 
     uint8_t* outY = dst;
-    for (uint32_t row = 0U; row < h; ++row) {
-        memcpy(outY + row * w, src + row * g.yStride, w);
+    if (g.yStride == w) {
+        memcpy(outY, src, static_cast<size_t>(w) * h);
+    } else {
+        for (uint32_t row = 0U; row < h; ++row) {
+            memcpy(outY + static_cast<size_t>(row) * w, src + static_cast<size_t>(row) * g.yStride, w);
+        }
     }
     const uint8_t* srcUv = src + g.yPlaneBytes;
-    uint8_t* outUv = dst + w * h;
-    for (uint32_t row = 0U; row < uvH; ++row) {
-        memcpy(outUv + row * w, srcUv + row * g.uvStride, w);
+    uint8_t* outUv = dst + static_cast<size_t>(w) * h;
+    if (g.uvStride == w) {
+        memcpy(outUv, srcUv, static_cast<size_t>(w) * uvH);
+    } else {
+        for (uint32_t row = 0U; row < uvH; ++row) {
+            memcpy(outUv + static_cast<size_t>(row) * w, srcUv + static_cast<size_t>(row) * g.uvStride, w);
+        }
     }
     return tightBytes;
 }

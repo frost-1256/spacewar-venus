@@ -132,6 +132,98 @@ constexpr VenusOpp kVenusOpps[5] = {
     { 460000000U, 0x2FU, 0xEAAAU, 3U }, // 920.00 MHz / 2 = 460.00 MHz
 };
 
+// SoC hardware profile table for multi-SoC generalization (SM7325/SC7280/SM8250/SM8350).
+// Adding a new Venus/Iris SoC entry requires only a new profile record without modifying
+// HFI packetization, session state, or the SoC-agnostic ABI v5 IOCTL contract.
+struct VenusSocProfile {
+    const char*     name;
+    const wchar_t*  defaultFwPath;
+    uint32_t        pasId;
+    uint32_t        smmuClientId;
+    uint8_t         smmuCbIndex;
+    uint8_t         pad[3];
+
+    uint64_t        gccBasePa;
+    uint32_t        gccSpan;
+    uint64_t        venusBasePa;
+    uint32_t        venusSpan;
+    uint32_t        videoCcOff;
+    uint64_t        appsSmmuBasePa;
+    uint32_t        appsSmmuSpan;
+
+    uint64_t        fwCarveoutDefault;
+    uint32_t        fwCarveoutSizeDef;
+
+    uint32_t        pllModeOff;
+    uint32_t        pllLValOff;
+    uint32_t        pllCalLValOff;
+    uint32_t        pllUserCtlOff;
+    uint32_t        pllUserCtlUOff;
+    uint32_t        pllUserCtlU1Off;
+    uint32_t        pllConfigCtlOff;
+    uint32_t        pllConfigCtlUOff;
+    uint32_t        pllConfigCtlU1Off;
+    uint32_t        pllTestCtlOff;
+    uint32_t        pllOpmodeOff;
+    uint32_t        pllAlphaValOff;
+
+    uint32_t        pllConfigCtl;
+    uint32_t        pllConfigCtlHi;
+    uint32_t        pllConfigCtlHi1;
+    uint32_t        pllUserCtl;
+    uint32_t        pllUserCtlHi;
+    uint32_t        pllUserCtlHi1;
+    uint32_t        pllCalL;
+
+    bool            skipAonLpiOnHalt;
+    uint32_t        maxWidth;
+    uint32_t        maxHeight;
+    uint32_t        numVppPipes;
+    uint32_t        defaultOppIndex;
+    uint32_t        maxSafeOppIndex;
+    uint32_t        maxOppIndex;
+    uint32_t        decCodecMask;
+    uint32_t        encCodecMask;
+    const VenusOpp* opps;
+    uint32_t        oppCount;
+};
+
+constexpr VenusSocProfile kSocProfileSm7325 = {
+    "SM7325-IRIS2_1",
+    L"\\??\\C:\\ProgramData\\spacewar-venus\\vpu20_1v.mbn",
+    9U,           // TrustZone PAS ID
+    0x04U,        // qcsmmu7325 0\S2CB\0x04 (VIDEO)
+    0x0AU,        // CB10 = S1_VIDEO_HLOS
+    {0, 0, 0},
+    kGccBasePa, kGccSpan,
+    kVenusBasePa, kVenusSpan, kVideoCcOff,
+    kAppsSmmuBasePa, kAppsSmmuSpan,
+    0x8A700000ULL, 0x00500000U,
+    kPllModeOff, kPllLValOff, kPllCalLValOff,
+    kPllUserCtlOff, kPllUserCtlUOff, kPllUserCtlU1Off,
+    kPllConfigCtlOff, kPllConfigCtlUOff, kPllConfigCtlU1Off,
+    kPllTestCtlOff, kPllOpmodeOff, kPllAlphaValOff,
+    kVideoPll0ConfigCtl, kVideoPll0ConfigCtlHi, kVideoPll0ConfigCtlHi1,
+    kVideoPll0UserCtl, kVideoPll0UserCtlHi, kVideoPll0UserCtlHi1,
+    kVideoPll0CalL,
+    true,         // IRIS2_1 quirk: skip AON_WRAPPER_MVP_NOC_LPI
+    4096U, 2176U,
+    1U,           // num_vpp_pipes
+    0U,           // defaultOppIndex
+    1U,           // maxSafeOppIndex (without EPIVENUS_FORCE_OPP)
+    4U,           // maxOppIndex
+    0x00007012U,  // H264(0x2) | MPEG2(0x10) | VP8(0x1000) | HEVC(0x2000) | VP9(0x4000)
+    0x00002002U,  // H264 | HEVC
+    kVenusOpps,
+    5U,
+};
+
+constexpr const VenusSocProfile* kVenusSocProfiles[] = {
+    &kSocProfileSm7325,
+};
+
+constexpr const VenusSocProfile& kActiveSocProfile = kSocProfileSm7325;
+
 // ============================================================================
 // 4. Venus VPU HFI v6 / IRIS2_1 Core Registers (offsets from kVenusBasePa = 0x0AA00000)
 // ============================================================================

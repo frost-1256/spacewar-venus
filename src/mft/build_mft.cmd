@@ -31,7 +31,7 @@ if not exist "%OBJ%" mkdir "%OBJ%"
  /DUNICODE /D_UNICODE /D_ARM64_ /DARM64 /D_WIN64 /DWIN32_LEAN_AND_MEAN ^
  /external:I "%KIT%\Include\%VER%\ucrt" /external:I "%KIT%\Include\%VER%\um" /external:I "%KIT%\Include\%VER%\shared" /external:I "%KIT%\Include\%VER%\winrt" /external:I "%VC%\include" ^
  /Fo"%OBJ%\\" /Fe"%OUT%\epivenusmft_test.exe" "%SRC%epivenusmft_test.cpp" ^
- /link mfplat.lib mf.lib mfuuid.lib ole32.lib advapi32.lib uuid.lib mfreadwrite.lib /NOLOGO /MACHINE:ARM64 /INCREMENTAL:NO ^
+ /link mfplat.lib mf.lib mfuuid.lib ole32.lib advapi32.lib uuid.lib mfreadwrite.lib d3d11.lib dxgi.lib /NOLOGO /MACHINE:ARM64 /INCREMENTAL:NO ^
  /LIBPATH:"%KIT%\Lib\%VER%\ucrt\arm64" /LIBPATH:"%KIT%\Lib\%VER%\um\arm64" /LIBPATH:"%VC%\lib\arm64" || exit /b 1
 
 echo BUILD_MFT_OK
