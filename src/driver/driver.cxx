@@ -1305,7 +1305,8 @@ NTSTATUS RunProbeLocked(DeviceContext* ctx, const EPIVENUS_PROBE_IN& req) noexce
     const uint32_t oppIdx    = req.oppIndex;
     const uint64_t fwAddr    = (req.fwCarveoutAddr != 0ULL) ? req.fwCarveoutAddr : kActiveSocProfile.fwCarveoutDefault;
     const uint32_t fwSize    = (req.fwCarveoutSize != 0U) ? req.fwCarveoutSize : kActiveSocProfile.fwCarveoutSizeDef;
-    PCWSTR fwPath            = (req.fwPath[0] != L'\0') ? req.fwPath : kActiveSocProfile.defaultFwPath;
+    const bool useDefaultFw  = (req.fwPath[0] == L'\0');
+    PCWSTR fwPath            = useDefaultFw ? kActiveSocProfile.defaultFwPath : req.fwPath;
 
     ctx->Diag.lastStep = EPIVENUS_STEP_MAP_MMIO;
     NTSTATUS st = EnsureMmioMapped(ctx);
@@ -1371,6 +1372,11 @@ NTSTATUS RunProbeLocked(DeviceContext* ctx, const EPIVENUS_PROBE_IN& req) noexce
     uint8_t* elfBuf = nullptr;
     uint32_t elfLen = 0U;
     st = ReadFileToPool(fwPath, &elfBuf, &elfLen);
+    if (useDefaultFw &&
+        (st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND) &&
+        kActiveSocProfile.legacyFwPath != nullptr && kActiveSocProfile.legacyFwPath[0] != L'\0') {
+        st = ReadFileToPool(kActiveSocProfile.legacyFwPath, &elfBuf, &elfLen);
+    }
     if (!NT_SUCCESS(st) || !elfBuf) { ctx->Diag.lastNtStatus = static_cast<uint32_t>(st); ShutdownVenusLocked(ctx); return st; }
     ctx->Diag.fwFileSize = elfLen;
 

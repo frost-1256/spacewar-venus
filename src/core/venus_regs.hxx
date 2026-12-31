@@ -138,6 +138,7 @@ constexpr VenusOpp kVenusOpps[5] = {
 struct VenusSocProfile {
     const char*     name;
     const wchar_t*  defaultFwPath;
+    const wchar_t*  legacyFwPath;
     uint32_t        pasId;
     uint32_t        smmuClientId;
     uint8_t         smmuCbIndex;
@@ -190,6 +191,7 @@ struct VenusSocProfile {
 
 constexpr VenusSocProfile kSocProfileSm7325 = {
     "SM7325-IRIS2_1",
+    L"\\SystemRoot\\System32\\drivers\\Firmware\\EpiVenus\\vpu20_1v.mbn",
     L"\\??\\C:\\ProgramData\\spacewar-venus\\vpu20_1v.mbn",
     9U,           // TrustZone PAS ID
     0x04U,        // qcsmmu7325 0\S2CB\0x04 (VIDEO)

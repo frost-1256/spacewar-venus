@@ -33,7 +33,7 @@ The tests use x64 AddressSanitizer. ARM64 artifacts go to build\driver, build\cl
 
 ## Install on the target
 
-Use a development device already configured to accept the test-signed driver and trust its signing certificate. Supply stock **vpu20_1v.mbn from your own device**. Firmware is never included in this repository. Place it at **C:\ProgramData\spacewar-venus\vpu20_1v.mbn**. Copy the driver package and client binaries to the target. Run elevated ARM64 PowerShell from the folder containing the INF, SYS and CAT.
+Use a development device already configured to accept the test-signed driver and trust its signing certificate. Supply stock **vpu20_1v.mbn from your own device**. Firmware is never included in this repository. Place it at **C:\Windows\System32\drivers\Firmware\EpiVenus\vpu20_1v.mbn** (legacy fallback: **C:\ProgramData\spacewar-venus\vpu20_1v.mbn**). Copy the driver package and client binaries to the target. Run elevated ARM64 PowerShell from the folder containing the INF, SYS and CAT.
 
 For a first installation, [DevCon Install](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-install) from the ARM64 WDK creates the root device. Run it only once to avoid duplicate devices.
 

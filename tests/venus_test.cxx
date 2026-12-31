@@ -579,7 +579,16 @@ static void TestAbi5AndSocProfile() {
     CHECK((EPIVENUS_OPEN_FLAG_UNCACHED_OPB & (EPIVENUS_FORCE_OPP | EPIVENUS_LINUX_DEBUG | 3U)) == 0U);
     CHECK(GUID_DEVINTERFACE_EPIVENUS.Data1 == 0x7A4E9C21U);
 
-    // Multi-SoC profile sanity
+    // Multi-SoC profile sanity & unified firmware paths
+    CHECK(kActiveSocProfile.defaultFwPath != nullptr);
+    CHECK(wcscmp(kActiveSocProfile.defaultFwPath,
+                 L"\\SystemRoot\\System32\\drivers\\Firmware\\EpiVenus\\vpu20_1v.mbn") == 0);
+    CHECK(kActiveSocProfile.legacyFwPath != nullptr);
+    CHECK(wcscmp(kActiveSocProfile.legacyFwPath,
+                 L"\\??\\C:\\ProgramData\\spacewar-venus\\vpu20_1v.mbn") == 0);
+    CHECK(wcscmp(kActiveSocProfile.defaultFwPath, kActiveSocProfile.legacyFwPath) != 0);
+    CHECK(wcslen(kActiveSocProfile.defaultFwPath) < RTL_NUMBER_OF(EPIVENUS_PROBE_IN::fwPath));
+    CHECK(wcslen(kActiveSocProfile.legacyFwPath) < RTL_NUMBER_OF(EPIVENUS_PROBE_IN::fwPath));
     CHECK(kActiveSocProfile.pasId == kVenusPasId);
     CHECK(kActiveSocProfile.smmuClientId == 0x04U && kActiveSocProfile.smmuCbIndex == 0x0AU);
     CHECK(kActiveSocProfile.gccBasePa == kGccBasePa && kActiveSocProfile.venusBasePa == kVenusBasePa);
