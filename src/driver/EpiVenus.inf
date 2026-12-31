@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: MIT
+; EpiVenus.inf - Open-source KMDF 1.31 Qualcomm Venus VPU (IRIS2_1 / HFI v6) driver
+; for Nothing Phone (1) "spacewar" (SM7325 / SC7280).
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 12/31/2026,1.0.0.12
+CatalogFile = epivenus.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+EpiVenus.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%DeviceDesc% = EpiVenus_Install, ROOT\EPIVENUS
+
+[EpiVenus_Install.NT]
+CopyFiles = EpiVenus_CopyFiles
+
+[EpiVenus_CopyFiles]
+EpiVenus.sys
+
+[EpiVenus_Install.NT.Services]
+AddService = EpiVenus,0x00000002,EpiVenus_Service_Inst
+
+[EpiVenus_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\EpiVenus.sys
+
+[EpiVenus_Install.NT.Wdf]
+KmdfService = EpiVenus, EpiVenus_WdfSection
+
+[EpiVenus_WdfSection]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName     = "Spacewar OSS"
+ManufacturerName = "Spacewar OSS"
+DiskName         = "Spacewar Venus VPU Driver Disk"
+DeviceDesc       = "Nothing Phone (1) Qualcomm Venus VPU (EpiVenus)"
+ServiceDesc      = "Spacewar Venus VPU KMDF Driver"

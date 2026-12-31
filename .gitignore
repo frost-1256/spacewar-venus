@@ -1,0 +1,12 @@
+build/
+*.pdb
+*.obj
+*.log
+*.mbn
+*.mdt
+*.nv12
+*.tar
+*.h264
+*.h265
+*.ivf
+*.mp4

@@ -1,0 +1,82 @@
+# EpiVenus
+
+Hardware video decoding on Windows 11 ARM64 for the Nothing Phone (1) (spacewar, Qualcomm SM7325). H.264, HEVC and VP9 decode to tightly packed NV12.
+
+- **EpiVenus.sys** is a KMDF 1.31 driver for Venus IRIS2_1. It manages clocks, SMMU CB10 mappings and PAS 9 firmware authentication, then polls HFI v6 queues with the A2H interrupts masked. Device resources and firmware layout are specific to this platform.
+- **epivenusctl.exe** drives the ABI 4 device directly for diagnostics and elementary stream decoding.
+- **EpiVenusMft.dll** is an asynchronous Media Foundation COM decoder. Its worker submits compressed access units to the same driver. **epivenusmft_test.exe** exercises direct activation, registered enumeration and Source Reader.
+
+## Verified on SM7325
+
+With driver 1.0.0.12, all three paths (CLI, direct MFT and enumerated MFT) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip.
+
+| Codec | Frames | FNV-1a 64 |
+| --- | --- | --- |
+| H.264 | 30/30 | 0xF476A053B4AA1D11 |
+| HEVC | 30/30 | 0x4BCB4A0098269F78 |
+| VP9 | 30/30 | 0x82499AC45B745DAD |
+
+The CLI also decoded all 120 frames of each 1080p60 input at 29.2 fps for H.264 and 33.2 fps for HEVC. The MFT smoke test, automatic `regsvr32` registration (`MFT_ENUM_FLAG_ASYNCMFT`), `MFTEnumEx` enumeration (`H264`, `HEVC`, `VP90` -> `NV12`), and registered decoding across all three codecs all passed bit-exact on real SM7325 silicon.
+
+## Build on Windows x64
+
+Mount the EWDK with SDK 10.0.28000.0 and MSVC ARM64 tools at H: or set the EWDK environment variable to its drive. The driver script needs a test code-signing certificate with a private key in the current user's Personal store. Run from the repository root in PowerShell.
+
+~~~powershell
+.\tests\build_tests.cmd
+.\src\driver\build_epivenus.cmd
+.\src\cli\build_cli.cmd
+.\src\mft\build_mft.cmd
+~~~
+
+The tests use x64 AddressSanitizer. ARM64 artifacts go to build\driver, build\cli and build\mft.
+
+## Install on the target
+
+Use a development device already configured to accept the test-signed driver and trust its signing certificate. Supply stock **vpu20_1v.mbn from your own device**. Firmware is never included in this repository. Place it at **C:\ProgramData\spacewar-venus\vpu20_1v.mbn**. Copy the driver package and client binaries to the target. Run elevated ARM64 PowerShell from the folder containing the INF, SYS and CAT.
+
+For a first installation, [DevCon Install](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-install) from the ARM64 WDK creates the root device. Run it only once to avoid duplicate devices.
+
+~~~powershell
+devcon.exe install .\EpiVenus.inf 'ROOT\EPIVENUS'
+~~~
+
+For an existing root device, use [PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) to update the driver.
+
+~~~powershell
+pnputil.exe /add-driver .\EpiVenus.inf /install
+~~~
+
+## Decode and register
+
+Run from a permanent administrator-controlled folder containing both clients, the DLL and test media. The CLI defaults to OPP 0 (133 MHz). OPP 1 (240 MHz) is also supported. The MFT tries OPP 1 then OPP 0.
+
+~~~powershell
+.\epivenusctl.exe probe --opp 0
+.\epivenusctl.exe decode clip.h264 --codec h264 --out h264.nv12
+.\epivenusctl.exe decode clip.hevc --codec hevc --opp 1 --out hevc.nv12
+.\epivenusctl.exe decode clip.ivf --codec vp9 --out vp9.nv12
+.\epivenusctl.exe diag
+.\epivenusmft_test.exe smoke
+.\epivenusmft_test.exe decode clip.h264 --codec h264 --direct --out direct.nv12
+~~~
+
+Use Annex-B for H.264 and HEVC, and IVF for VP9. For raw MFT inputs other than 720p, supply the dimensions with --size, for example --size 1920x1080.
+
+Register in elevated native ARM64 PowerShell. Wait for registration to finish before running enum.
+
+~~~powershell
+& "$env:SystemRoot\System32\regsvr32.exe" "$PWD\EpiVenusMft.dll"
+.\epivenusmft_test.exe enum
+.\epivenusmft_test.exe decode clip.h264 --codec h264 --enum --out registered.nv12
+fc.exe /b direct.nv12 registered.nv12
+.\epivenusmft_test.exe source-reader "$PWD\clip.mp4" --out reader.nv12
+~~~
+
+Source Reader may select a different decoder. Check the reported selection. To unregister before removing or relocating the DLL, run the following.
+
+~~~powershell
+& "$env:SystemRoot\System32\regsvr32.exe" /u "$PWD\EpiVenusMft.dll"
+~~~
+
+See [Stage 2](STAGE2.md) for registration details and verification steps. Project code is distributed under the [MIT License](LICENSE).

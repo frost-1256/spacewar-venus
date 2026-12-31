@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: MIT
+// x64 AddressSanitizer host unit tests for spacewar-venus core logic
+// (clocks/PLL0/GDSCs/ownership, IRIS2_1 halt_axi quirk, ELF32 vpu20_1v.mbn & MDT, HFI v6 IFACEQ).
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <vector>
+#include "../src/mft/mft_core.hxx"
+#include "../src/common/frame_split.hxx"
+#define EPIVENUS_HOST_TEST
+#include "../src/driver/decode_session.hxx"
+#include <map>
+#include <fstream>
+
+#include "../src/core/venus_regs.hxx"
+#include "../src/core/venus_elf.hxx"
+#include "../src/core/venus_hfi.hxx"
+
+using namespace epi::venus;
+using namespace epi::venus::hfi;
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond) do { \
+    if (cond) { ++g_pass; } \
+    else { ++g_fail; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); } \
+} while (0)
+
+struct FakeHwIo {
+    std::map<uint32_t, uint32_t> gcc;
+    std::map<uint32_t, uint32_t> venus;
+    bool touchedAonLpi = false;
+    uint32_t delayCalls = 0;
+
+    FakeHwIo() {
+        // Initialize gates OFF (CLK_OFF=1, ENABLE=0), GDSCs collapsed (SW_COLLAPSE=1, PWR_ON=0)
+        gcc[kGccVideoAhbClk]         = kCbcrClkOff;
+        gcc[kGccVideoAxi0Clk]        = kCbcrClkOff;
+        gcc[kGccVideoMvpThrottleClk] = kCbcrClkOff;
+        gcc[kGccVideoXoClk]          = kCbcrClkOff;
+        gcc[kGccHlos1MmuGdscSf0]     = kGdscSwCollapse;
+        gcc[kGccHlos1MmuClkSf0]      = kCbcrClkOff;
+        gcc[kGccHlos1MmuClkAll]      = kCbcrClkEnable; // Already ON by another driver! Must NOT be turned off!
+        gcc[kGccHlos1MmuClkTcu]      = kCbcrClkEnable; // Already ON by another driver!
+
+        venus[kVideoCcOff + kPllModeOff]       = 0U; // Needs calibration first time
+        venus[kVideoCcOff + kMvscGdscOff]      = kGdscSwCollapse;
+        venus[kVideoCcOff + kMvs0GdscOff]      = kGdscSwCollapse;
+        venus[kVideoCcOff + kVenusAhbClkOff]   = kCbcrClkOff;
+        venus[kVideoCcOff + kMvscCtlAxiClkOff] = kCbcrClkOff;
+        venus[kVideoCcOff + kMvscCoreClkOff]   = kCbcrClkOff;
+        venus[kVideoCcOff + kIrisAhbClkOff]    = kCbcrClkOff;
+        venus[kVideoCcOff + kSleepClkOff]      = kCbcrClkOff;
+        venus[kVideoCcOff + kMvs0AxiClkOff]    = kCbcrClkOff;
+        venus[kVideoCcOff + kMvs0CoreClkOff]   = kCbcrClkOff;
+        venus[kRegWrapperDbgLpiStatV6]         = 0U;
+    }
+
+    uint32_t ReadGcc(uint32_t off) const {
+        auto it = gcc.find(off);
+        return it == gcc.end() ? 0U : it->second;
+    }
+    void WriteGcc(uint32_t off, uint32_t val) {
+        if (off == kGccHlos1MmuGdscSf0) {
+            gcc[off] = (val & kGdscSwCollapse) ? kGdscSwCollapse : kGdscPwrOn;
+        } else {
+            gcc[off] = (val & kCbcrClkEnable) ? (val & ~kCbcrVotedNotOnMask) : (val | kCbcrClkOff);
+        }
+    }
+    uint32_t ReadVenus(uint32_t off) const {
+        auto it = venus.find(off);
+        return it == venus.end() ? 0U : it->second;
+    }
+    void WriteVenus(uint32_t off, uint32_t val) {
+        if (off >= kAonBaseV6 && off < kAonBaseV6 + 0x100U) {
+            touchedAonLpi = true;
+        }
+        if (off == kVideoCcOff + kPllOpmodeOff) {
+            venus[off] = val;
+            if (val & 1U) {
+                venus[kVideoCcOff + kPllModeOff] |= (kPllModeLockDet | kPllModePcalDone);
+            } else {
+                venus[kVideoCcOff + kPllModeOff] &= ~kPllModeLockDet;
+            }
+            return;
+        }
+        if (off == kVideoCcOff + kIrisRcgCmdOff || off == kVideoCcOff + kSleepRcgCmdOff) {
+            venus[off] = val & ~(kRcgCmdUpdate | kRcgCmdRootOff);
+            return;
+        }
+        if (off == kVideoCcOff + kMvscGdscOff || off == kVideoCcOff + kMvs0GdscOff) {
+            uint32_t nv = val;
+            if (val & kGdscSwCollapse) nv &= ~kGdscPwrOn;
+            else nv |= kGdscPwrOn;
+            venus[off] = nv;
+            return;
+        }
+        if (off >= kVideoCcOff + 0x2000U && off <= kVideoCcOff + 0x9000U) {
+            venus[off] = (val & kCbcrClkEnable) ? (val & ~kCbcrVotedNotOnMask) : (val | kCbcrClkOff);
+            return;
+        }
+        venus[off] = val;
+    }
+    void DelayUs(uint32_t) { ++delayCalls; }
+};
+
+static void TestVideoGateReadback() {
+    struct GateIo : FakeHwIo {
+        uint32_t gate = kVideoCcOff + kIrisAhbClkOff;
+        uint32_t readback = 0U;
+        uint32_t status = 0U;
+        unsigned reads = 0;
+        uint32_t ReadVenus(uint32_t off) {
+            if (off != gate) return FakeHwIo::ReadVenus(off);
+            ++reads;
+            return reads == 1 ? 0U : reads == 2 ? readback : status;
+        }
+        void WriteVenus(uint32_t off, uint32_t value) {
+            if (off != gate) FakeHwIo::WriteVenus(off, value);
+        }
+    };
+    auto run = [](uint32_t gate, uint32_t readback, uint32_t status, bool expected) {
+        GateIo io;
+        io.gate = kVideoCcOff + gate;
+        io.readback = readback;
+        io.status = status;
+        VenusClockState state{};
+        VenusClockCtrl<GateIo> ctrl(io, state);
+        ClockFailInfo fail{};
+        CHECK(ctrl.EnableAll(0U, fail) == expected);
+        if (expected) {
+            CHECK(io.reads >= 3 && fail.step == 0U);
+        } else {
+            CHECK(fail.step == 7U && fail.failAddr == kVenusBasePa + io.gate);
+            CHECK(fail.failVal == (io.reads > 2 ? status : readback));
+        }
+        ctrl.DisableAllOwned();
+    };
+    run(kIrisAhbClkOff, 0U, 0U, true);
+    run(kIrisAhbClkOff, 0xFFFFFFFFU, 0U, false);
+    run(kIrisAhbClkOff, 0U, kCbcrClkOff, false);
+    run(kIrisAhbClkOff, 0U, 0x10000000U, false);
+    run(kVenusAhbClkOff, 0U, 0U, false);
+}
+
+static void TestClocksAndOwnership() {
+    FakeHwIo io;
+    VenusClockState st{};
+    VenusClockCtrl<FakeHwIo> ctrl(io, st);
+    ClockFailInfo fail{};
+
+    CHECK(!ctrl.EnableAll(3U, fail) && !st.ownedGcc && !st.ownedVideoCc);
+    CHECK(ctrl.EnableAll(0U, fail));
+    CHECK(io.ReadVenus(kVideoCcOff + kPllAlphaValOff)==0xd555);
+    CHECK(io.ReadVenus(kVideoCcOff + kPllCalLValOff)==0x44);
+    CHECK((io.ReadVenus(kVideoCcOff + kPllUserCtlOff)&0xf03)==3);
+    CHECK(io.ReadVenus(kVideoCcOff + kPllOpmodeOff)==1);
+    CHECK((io.ReadVenus(kVideoCcOff + kIrisRcgCfgOff)&kRcgCfgMask)==0x305);
+    ctrl.DisableAllOwned();
+    CHECK(ctrl.EnableAll(1U, fail)); // 240 MHz OPP
+    CHECK(fail.step == 0U);
+    CHECK((st.ownedGcc & kOwnGccAhb) != 0U);
+    CHECK((st.ownedGcc & kOwnMmuClkSf0) != 0U);
+    CHECK((st.ownedGcc & kOwnMmuClkAll) == 0U); // Was already ON!
+    CHECK((st.ownedGcc & kOwnMmuClkTcu) == 0U); // Was already ON!
+    CHECK((st.ownedGdsc & kMvs0InHwMode) != 0U);
+    CHECK((io.ReadVenus(kVideoCcOff + kMvs0GdscOff) & kGdscHwControl) != 0U);
+    CHECK((io.ReadVenus(kVideoCcOff + kPllLValOff)) == 0x19U); // 480 MHz
+    CHECK((io.ReadVenus(kVideoCcOff + kIrisRcgCfgOff) & kRcgCfgMask) == ((3U << 8) | 3U));
+
+    // Teardown must release ONLY owned clocks and leave pre-existing MMU ALL/TCU intact
+    ctrl.DisableAllOwned();
+    CHECK(st.ownedGcc == 0U);
+    CHECK(st.ownedVideoCc == 0U);
+    CHECK(st.ownedGdsc == 0U);
+    CHECK((io.ReadGcc(kGccHlos1MmuClkAll) & kCbcrClkEnable) != 0U);
+    CHECK((io.ReadGcc(kGccHlos1MmuClkTcu) & kCbcrClkEnable) != 0U);
+    CHECK((io.ReadGcc(kGccVideoAhbClk) & kCbcrClkEnable) == 0U);
+    CHECK((io.ReadVenus(kVideoCcOff + kMvscGdscOff) & kGdscSwCollapse) != 0U);
+    CHECK((io.ReadVenus(kVideoCcOff + kMvs0GdscOff) & kGdscSwCollapse) != 0U);
+    CHECK((io.ReadVenus(kVideoCcOff + kMvs0GdscOff) & kGdscHwControl) == 0U);
+}
+
+static void TestPollingInterruptMask() {
+    struct TraceIo : FakeHwIo {
+        bool ignoreMask = false;
+        unsigned starts = 0U;
+        unsigned masks = 0U;
+        void WriteVenus(uint32_t off, uint32_t value) {
+            if (off == kRegWrapperIntrMask) {
+                ++masks;
+                CHECK((value & 0xCU) == 0xCU);
+                if (ignoreMask) return;
+            }
+            if (off == kRegVidcCtrlInit) {
+                ++starts;
+                CHECK(value == 1U && masks == 1U);
+                CHECK((ReadVenus(kRegWrapperIntrMask) & 0xCU) == 0xCU);
+            }
+            FakeHwIo::WriteVenus(off, value);
+        }
+    };
+    for (uint32_t initial : {0U, 4U, 8U, 12U, 0xA5000011U}) {
+        TraceIo io;
+        io.venus[kRegWrapperIntrMask] = initial;
+        uint32_t mask = 0U;
+        CHECK(StartVenusPollingCore(io, mask));
+        CHECK(mask == (initial | 0xCU) && io.starts == 1U);
+        io.WriteVenus(kRegCpuCsA2hSoftIntClr, 1U);
+        CHECK(MaskVenusPollingIrqs(io, mask));
+        CHECK(VenusHaltAxiIris2_1(io));
+        CHECK(io.masks == 2U && io.ReadVenus(kRegWrapperIntrMask) == (initial | 0xCU));
+    }
+    TraceIo stuck;
+    stuck.ignoreMask = true;
+    stuck.venus[kRegWrapperIntrMask] = 4U;
+    uint32_t mask = 0U;
+    CHECK(!StartVenusPollingCore(stuck, mask));
+    CHECK(stuck.starts == 0U && mask == 4U);
+    CHECK(!MaskVenusPollingIrqs(stuck, mask));
+}
+
+static void TestIris21HaltAxiQuirk() {
+    FakeHwIo io;
+    uint32_t lpi = 99U;
+    CHECK(VenusHaltAxiIris2_1(io, &lpi));
+    CHECK(lpi == 0U);
+    CHECK(io.ReadVenus(kRegX2RpmhV6) == 0x3U);
+    CHECK(io.ReadVenus(kRegWrapperDbgLpiCtrlV6) == 0x0U);
+    CHECK(!io.touchedAonLpi); // CRITICAL IRIS2_1 QUIRK!
+}
+
+static void TestCarveoutAndSmc() {
+    CHECK(IsValidVenusCarveout(0x8A700000ULL, 0x00500000U));  // qcpilEXT7325.inf VENUS
+    CHECK(!IsValidVenusCarveout(0x88900000ULL, 0x00500000U)); // Overlaps CDSP
+    CHECK(!IsValidVenusCarveout(0x8A600000ULL, 0x00500000U)); // Overlaps tail of CDSP
+    CHECK(!IsValidVenusCarveout(0x8B200000ULL, 0x00500000U)); // Overlaps DHMS
+    CHECK(!IsValidVenusCarveout(0x8B100000ULL, 0x00500000U)); // Overlaps IPA & DHMS
+    CHECK(!IsValidVenusCarveout(0x8B800000ULL, 0x00500000U)); // Overlaps MPSS
+
+    VenusSmcCall smc{};
+    CHECK(BuildPasInitImageSmc(kVenusPasId, 0x80001000ULL, smc));
+    CHECK(smc.smc_id == 0x02000201U && smc.param_id == 0x82U && smc.args[0] == 9ULL);
+    CHECK(BuildPasMemSetupSmc(kVenusPasId, 0x8A700000ULL, 0x00500000U, smc));
+    CHECK(smc.smc_id == 0x02000202U && smc.param_id == 0x03U && smc.args[1] == 0x8A700000ULL);
+    BuildMpVideoVarSmc(kVenusCpStart, kVenusCpSize, kVenusCpNonPixStart, kVenusCpNonPixSize, smc);
+    CHECK(smc.smc_id == 0x02000C08U && smc.param_id == 0x04U && smc.args[1] == 0x25800000ULL);
+}
+
+static void TestRealVpu20ElfIfPresent() {
+    // Test synthetic ELF32 first, plus verify against local stock vpu20_1v.mbn if present on dev PC
+    std::ifstream f("C:\\Users\\spring\\Desktop\\spacewar_woa\\stock-rom\\vx\\firmware\\vpu20_1v.mbn", std::ios::binary);
+    if (!f) return;
+    std::vector<uint8_t> mbn((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    ParsedVenusElf parsed{};
+    CHECK(ParseVenusElf32(mbn.data(), static_cast<uint32_t>(mbn.size()), kVenusCarveoutSizeDef, parsed) == VenusElfStatus::Ok);
+    CHECK(parsed.entry == 0x0F500000U);
+    CHECK(parsed.mdtBytes == 8068U);
+    CHECK(parsed.totalSpan == 0x00500000U);
+    CHECK(parsed.loadSegCount == 14U);
+
+    std::vector<uint8_t> mdtBuf(parsed.mdtBytes);
+    CHECK(AssembleVenusMdt(mbn.data(), parsed, mdtBuf.data(), static_cast<uint32_t>(mdtBuf.size())));
+
+    std::ifstream fm("C:\\Users\\spring\\Desktop\\spacewar_woa\\stock-rom\\vx\\firmware\\vpu20_1v.mdt", std::ios::binary);
+    if (fm) {
+        std::vector<uint8_t> refMdt((std::istreambuf_iterator<char>(fm)), std::istreambuf_iterator<char>());
+        CHECK(refMdt.size() == mdtBuf.size());
+        CHECK(memcmp(refMdt.data(), mdtBuf.data(), mdtBuf.size()) == 0);
+    }
+
+    // Verify 32-bit aligned segment copy places PH[19] at 0x004FF000 without overflow
+    std::vector<uint8_t> carve(kVenusCarveoutSizeDef, 0xCC);
+    CHECK(CopyVenusLoadSegments32(mbn.data(), parsed, kVenusCarveoutSizeDef, [&](uint32_t off, uint32_t val) {
+        memcpy(carve.data() + off, &val, 4U);
+    }));
+    CHECK(memcmp(carve.data(), mbn.data() + 0x100000U, 0x12CU) == 0);
+    CHECK(carve[0x00106000U] == 0U); // BSS zeroed
+}
+
+static void TestHfiQueuesAndPackets() {
+    std::vector<uint8_t> shared(kSharedQSize, 0xAA);
+    IfaceQueueMem q{};
+    CHECK(InitIfaceQueues(shared.data(), 0x25800000U, kSharedQSize, q));
+    CHECK(q.baseDa == 0x25800000U);
+    CHECK(q.sfrDa == 0x25800000U + kAlignedQueueSize);
+    CHECK(q.qhdr[kIfaceqCmdIdx]->rx_req == 1U);
+    CHECK(q.qhdr[kIfaceqMsgIdx]->rx_req == 1U);
+    CHECK(q.qhdr[kIfaceqDbgIdx]->rx_req == 0U); // Must be 0!
+
+    // Push SYS_INIT + UBWC_CONFIG + PING and wrap-around test near end of ring
+    SysInitPkt initPkt{};
+    BuildSysInit(initPkt);
+    bool ring = false;
+    CHECK(WriteCmdQueue(q, &initPkt, true, ring, []() {}));
+    CHECK(ring);
+    CHECK(q.qhdr[kIfaceqCmdIdx]->write_idx == 3U);
+
+    // Simulate wrap-around on MSGQ
+    q.qhdr[kIfaceqMsgIdx]->read_idx  = kIfaceqQueueDwords - 2U;
+    q.qhdr[kIfaceqMsgIdx]->write_idx = kIfaceqQueueDwords - 2U;
+    // Write a 24-byte MsgSysInitDoneHdr + codec_supported property wrapped across end of ring
+    uint32_t synth[7] = { 28U, kMsgSysInit, kErrNone, 1U, kPropParamCodecSupported, kCodecH264 | kCodecHevc | kCodecVp9, kCodecH264 | kCodecHevc };
+    memcpy(q.qbuf[kIfaceqMsgIdx] + ((kIfaceqQueueDwords - 2U) << 2), &synth[0], 8U);
+    memcpy(q.qbuf[kIfaceqMsgIdx], &synth[2], 20U);
+    q.qhdr[kIfaceqMsgIdx]->write_idx = 5U;
+
+    uint8_t rxBuf[128]{};
+    uint32_t rxBytes = 0U;
+    bool txReq = false;
+    CHECK(ReadQueue(q, kIfaceqMsgIdx, rxBuf, sizeof(rxBuf), rxBytes, txReq, []() {}));
+    CHECK(rxBytes == 28U);
+    auto mq = q.qhdr[kIfaceqMsgIdx];
+    mq->write_idx = 6U;
+    uint32_t invalid = 0x100U;
+    memcpy(q.qbuf[kIfaceqMsgIdx]+20,&invalid,4);
+    uint32_t rejected = 0;
+    CHECK(!ReadQueue(q,kIfaceqMsgIdx,rxBuf,sizeof(rxBuf),rejected,txReq,[](){}));
+    invalid = 12U;
+    memcpy(q.qbuf[kIfaceqMsgIdx]+20,&invalid,4);
+    CHECK(!ReadQueue(q,kIfaceqMsgIdx,rxBuf,sizeof(rxBuf),rejected,txReq,[](){}));
+    CHECK(mq->read_idx == 5U);
+    mq->write_idx = 5U;
+    CHECK(q.qhdr[kIfaceqMsgIdx]->read_idx == 5U);
+    uint32_t err = 99U, dec = 0U, enc = 0U;
+    CHECK(ParseSysInitDone(rxBuf, rxBytes, err, dec, enc));
+    CHECK(err == kErrNone);
+    CHECK(dec == (kCodecH264 | kCodecHevc | kCodecVp9));
+    CHECK(enc == (kCodecH264 | kCodecHevc));
+
+    // Image version parser
+    uint8_t verMsg[64]{};
+    auto* vh = reinterpret_cast<MsgSysPropertyInfoHdr*>(verMsg);
+    vh->hdr.size = 36U;
+    vh->hdr.pkt_type = kMsgSysPropertyInfo;
+    vh->num_properties = 1U;
+    vh->property = kPropSysImageVersion;
+    memcpy(verMsg + sizeof(MsgSysPropertyInfoHdr), "VIDEO.VE.5.4-00060", 18U);
+    char outVer[64]{};
+    CHECK(ParseSysImageVersion(verMsg, 36U, outVer, sizeof(outVer)));
+    CHECK(strcmp(outVer, "VIDEO.VE.5.4-00060") == 0);
+}
+
+static void TestDecodeHelpersAndParsers() {
+    // 1920x1080 linear NV12 geometry: yStride=1920 (128-aligned), yScanlines=1088 (32-aligned), uvScanlines=544
+    const Nv12Geometry g1080 = CalcNv12Linear(1920U, 1080U);
+    CHECK(g1080.yStride == 1920U);
+    CHECK(g1080.yScanlines == 1088U);
+    CHECK(g1080.uvScanlines == 544U);
+    CHECK(g1080.totalBytes == AlignUp(1920U * 1088U + 1920U * 544U, 4096U));
+    CHECK(CalcNv12UbwcSize(1920U, 1080U) > g1080.totalBytes);
+
+    // 1280x720 linear NV12
+    const Nv12Geometry g720 = CalcNv12Linear(1280U, 720U);
+    CHECK(g720.yStride == 1280U && g720.yScanlines == 736U && g720.uvScanlines == 368U);
+
+    // Session packet builders
+    SessionInitPkt si{};
+    BuildSessionInit(si, 42U, kSessionTypeDec, kCodecHevc);
+    CHECK(si.shdr.hdr.size == 20U && si.shdr.session_id == 42U && si.session_domain == 2U && si.session_codec == kCodecHevc);
+
+    SessionSetPlaneConstraintsPkt pc{};
+    BuildSessionSetNv12ConstraintsV6(pc, 42U, kBufOutput2);
+    CHECK(pc.property == kPropParamPlaneConstraints && pc.num_planes == 2U);
+    CHECK(pc.plane[0].stride_multiples == 128U && pc.plane[0].min_plane_buffer_height_multiple == 32U);
+    CHECK(pc.plane[1].min_plane_buffer_height_multiple == 16U);
+
+    SessionFillBufferPkt ftb{};
+    BuildSessionFtb(ftb, 42U, kBufOutput2, 0x26000000U, g1080.totalBytes, 3U);
+    CHECK(ftb.stream_id == 1U && ftb.output_tag == 3U && ftb.packet_buffer == 0x26000000U);
+
+    // Sequence-changed parser
+    uint32_t evBuf[32]{};
+    auto* eh = reinterpret_cast<MsgEventNotifyHdr*>(evBuf);
+    eh->shdr.hdr.pkt_type = kMsgEventNotify;
+    eh->shdr.session_id   = 42U;
+    eh->event_id          = kEventSessionSeqChanged;
+    eh->event_data1       = kEventSeqChangedInsufficient;
+    eh->event_data2       = 2U;
+    uint32_t* p = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(evBuf) + sizeof(MsgEventNotifyHdr));
+    p[0] = kPropParamFrameSize; p[1] = kBufOutput; p[2] = 1920U; p[3] = 1080U;
+    p[4] = kPropParamVdecDpbCounts; p[5] = 4U; p[6] = 6U; p[7] = 2U; p[8] = 3U; p[9] = 7U;
+    eh->shdr.hdr.size = sizeof(MsgEventNotifyHdr) + 10U * 4U;
+    ParsedSeqChange sc{};
+    CHECK(ParseEventSeqChanged(reinterpret_cast<uint8_t*>(evBuf), eh->shdr.hdr.size, sc));
+    CHECK(sc.insufficient && sc.width == 1920U && sc.height == 1080U && sc.minBufCount == 7U);
+}
+
+template<class T>
+static void Wire(const T& pkt, std::initializer_list<uint32_t> expected) {
+    CHECK(sizeof(T) == expected.size() * 4 && !memcmp(&pkt, expected.begin(), sizeof(T)));
+}
+
+static void TestV6Wire() {
+    SysInitPkt init{}; BuildSysInit(init); Wire(init,{12,0x10001,1});
+    SysPcPrepPkt pc{}; BuildSysPcPrep(pc); Wire(pc,{8,0x10002});
+    SysPingPkt ping{}; BuildSysPing(ping,9); Wire(ping,{12,0x210002,9});
+    SysGetPropertyPkt ver{}; BuildSysImageVersion(ver); Wire(ver,{16,0x10006,1,6});
+    SysSetDebugConfigPkt dbg{}; BuildSysDebugConfig(dbg,7,2); Wire(dbg,{24,0x10005,1,1,7,2});
+    BuildSysDebugConfig(dbg); Wire(dbg,{24,0x10005,1,1,7,1});
+    BuildSysDebugConfig(dbg,kDebugLinuxMask); Wire(dbg,{24,0x10005,1,1,0x1c,1});
+    bool sticky = false;
+    CHECK(KeepFirmwareLine(sticky,"Host cmd",8) && !sticky);
+    CHECK(KeepFirmwareLine(sticky,"VFW_E",5) && sticky);
+    CHECK(!KeepFirmwareLine(sticky,"Host cmd",8) && sticky);
+    CHECK(KeepFirmwareLine(sticky,"VFW_F",5) && sticky);
+    MsgEventNotifyHdr failure{{{24,kMsgEventNotify},7},kEventSessionError,0x1008,0x201002};
+    CHECK(IsDecodeError(failure,7) && !IsDecodeError(failure,8));
+    failure.event_id=kEventSysError;
+    CHECK(IsDecodeError(failure,8));
+    failure.event_id=kEventSessionSeqChanged;
+    CHECK(!IsDecodeError(failure,7));
+    CHECK(IsFirmwareErrorLine("VFW_E bad setting", 5));
+    CHECK(IsFirmwareErrorLine(" vfw_F", 6));
+    CHECK(IsFirmwareErrorLine("FAIL err", 8));
+    CHECK(IsFirmwareErrorLine("UnSupported", 5));
+    CHECK(!IsFirmwareErrorLine("Host cmd", 8));
+    CHECK(!IsFirmwareErrorLine("ERR", 2));
+    CHECK(SupportsSufficientSeqChange("14:VIDEO.VPU.5.4-00051"));
+    CHECK(SupportsSufficientSeqChange("14:video-firmware.5.5-1"));
+    CHECK(SupportsSufficientSeqChange("VIDEO.VE.5.4-00060-x"));
+    CHECK(!SupportsSufficientSeqChange("14:VIDEO.VE.5.4-00050"));
+    CHECK(!SupportsSufficientSeqChange("14:VIDEO.VE.5.4-"));
+    CHECK(!SupportsSufficientSeqChange(""));
+    SysSetEnablePkt en{}; BuildSysPowerControl(en,1); Wire(en,{20,0x10005,1,5,1});
+    SysSetUbwcConfigPkt ub{}; BuildSysUbwcConfigSc7280(ub);
+    Wire(ub,{56,0x10005,1,8,0,0,7,8,32,14,0,0,0,0});
+    SessionInitPkt si{}; BuildSessionInit(si,9,kSessionTypeDec,kCodecH264); Wire(si,{20,0x10007,9,2,2});
+    const uint32_t commands[] = {kCmdSessionLoadResources,kCmdSessionStart,kCmdSessionStop,
+                                 kCmdSessionContinue,kCmdSessionReleaseResources,kCmdSysSessionEnd};
+    const uint32_t ids[] = {0x211001,0x211002,0x211003,0x21100d,0x21100c,0x10008};
+    for (unsigned i=0;i<6;i++) {
+        SessionSimpleCmdPkt cmd{}; BuildSessionSimple(cmd,9,commands[i]); Wire(cmd,{12,ids[i],9});
+    }
+    SessionFlushPkt fl{}; BuildSessionFlush(fl,9,kFlushAll); Wire(fl,{16,0x211008,9,0x1000004});
+    SessionGetPropertyPkt get{}; BuildSessionGetProp(get,9,kPropConfigBufferRequirements);
+    Wire(get,{20,0x211009,9,1,0x202001});
+    SessionSetProp1U32Pkt a{}; BuildSessionSetProp1(a,9,kPropParamWorkMode,1); Wire(a,{24,0x11001,9,1,0x1015,1});
+    BuildSessionSetProp1(a,9,kPropConfigVideoCoresUsage,1); Wire(a,{24,0x11001,9,1,0x2002,1});
+    BuildSessionSetProp1(a,9,kPropParamWorkRoute,1); Wire(a,{24,0x11001,9,1,0x1017,1});
+    BuildSessionSetProp1(a,9,kPropParamVdecEnableSuffSeqChg,1); Wire(a,{24,0x11001,9,1,0x100300b,1});
+    SessionSetProp2U32Pkt b{}; BuildSessionSetProp2(b,9,kPropParamBufferSizeActual,kBufOutput2,4096);
+    Wire(b,{28,0x11001,9,1,0x20100c,3,4096});
+    BuildSessionSetProp2(b,9,kPropParamVdecConcealColor,0x808010,0x08020010);
+    Wire(b,{28,0x11001,9,1,0x1003002,0x808010,0x08020010});
+    BuildSessionSetProp2(b,9,kPropParamUncompFmtSelect,kBufOutput2,kColorFmtNv12);
+    Wire(b,{28,0x11001,9,1,0x1003,3,2});
+    BuildSessionSetProp2(b,9,kPropParamUncompFmtSelect,kBufOutput,kColorFmtNv12Ubwc);
+    Wire(b,{28,0x11001,9,1,0x1003,2,0x8002});
+    SessionSetProp3U32Pkt c{}; BuildSessionSetBufCount4xx(c,9,kBufOutput,32,32);
+    Wire(c,{32,0x11001,9,1,0x201001,2,32,32});
+    SessionSetFrameSizePkt fs{}; BuildSessionSetFrameSize(fs,9,kBufInput,1280,720);
+    Wire(fs,{32,0x11001,9,1,0x1001,1,1280,720});
+    BuildSessionSetFrameSize(fs,9,kBufOutput2,1280,AlignUp(720,32));
+    Wire(fs,{32,0x11001,9,1,0x1001,3,1280,736});
+    SessionSetMultiStreamPkt ms{}; BuildSessionSetMultiStream(ms,9,kBufOutput2,1);
+    Wire(ms,{28,0x11001,9,1,0x1003001,3,1});
+    SessionSetPlaneConstraintsPkt planes{}; BuildSessionSetNv12ConstraintsV6(planes,9);
+    Wire(planes,{60,0x11001,9,1,0x201002,3,2,128,8192,32,256,128,8192,16,256});
+    SessionSetInternalBufferPkt set{}; BuildSessionSetInternalBuf(set,9,kBufInternalScratch,5000,0x26000000);
+    Wire(set,{36,0x11002,9,6,5000,0,5000,1,0x26000000});
+    SessionReleaseInternalBufferPkt rel{}; BuildSessionReleaseInternalBuf(rel,9,kBufInternalScratch1,5000,0x26000000);
+    Wire(rel,{36,0x21100b,9,7,5000,0,1,1,0x26000000});
+    SessionEmptyBufferCompressedPkt etb{}; BuildSessionEtbDecoder(etb,9,0x26000000,4096,55,0x100000002ULL,16,77);
+    Wire(etb,{60,0x211004,9,1,2,16,0,0,0,4096,55,77,0x26000000,0,0});
+    SessionFillBufferPkt ftb{}; BuildSessionFtb(ftb,9,kBufOutput2,0x26000000,4096,77);
+    Wire(ftb,{44,0x211005,9,1,0,4096,0,77,0x26000000,0,0});
+    Wire(MsgSysInitDoneHdr{{16,kMsgSysInit},2,3},{16,0x20001,2,3});
+    Wire(MsgSysPcPrepDonePkt{{12,kMsgSysPcPrep},1},{12,0x20002,1});
+    Wire(MsgSysPingAckPkt{{12,kMsgSysPingAck},1},{12,0x220002,1});
+    Wire(MsgSysPropertyInfoHdr{{16,kMsgSysPropertyInfo},1,6},{16,0x2000a,1,6});
+    Wire(MsgSysDebugHdr{{24,kMsgSysDebug},1,2,3,4},{24,0x20004,1,2,3,4});
+    Wire(MsgSessionInitDoneHdr{{{20,kMsgSysSessionInit},9},0,1},{20,0x20006,9,0,1});
+    Wire(MsgSessionReleaseBuffersDoneHdr{{{20,kMsgSessionReleaseBuffers},9},0,1},{20,0x22100c,9,0,1});
+    Wire(MsgSessionSimpleDonePkt{{{16,kMsgSessionStart},9},1},{16,0x221002,9,1});
+    Wire(MsgSessionFlushDonePkt{{{20,kMsgSessionFlush},9},1,2},{20,0x221006,9,1,2});
+    Wire(MsgSessionPropertyInfoHdr{{{20,kMsgSessionPropertyInfo},9},1,2},{20,0x221009,9,1,2});
+    Wire(MsgEventNotifyHdr{{{24,kMsgEventNotify},9},kEventReleaseBufferRef,1,2},{24,0x21001,9,0x1000006,1,2});
+    Wire(EventReleaseBufferRefData{1,2,3},{1,2,3});
+    Wire(BufferRequirements{1,2,3,4,5,6,7,8},{1,2,3,4,5,6,7,8});
+    MsgSessionEbdPkt e{}; e.shdr={ {36,kMsgSessionEmptyBuffer},9 }; e.input_tag=7; e.packet_buffer=8;
+    Wire(e,{36,0x221007,9,0,0,0,7,8,0});
+    MsgSessionFbdUncompressedPkt f{}; f.shdr={ {100,kMsgSessionFillBuffer},9 }; f.stream_id=1;
+    f.flags=kBufFlagReadOnly; f.alloc_len=8; f.filled_len=7; f.offset=6; f.output_tag=5; f.packet_buffer=4;
+    Wire(f,{100,0x221008,9,1,0,0,0,0,512,0,0,0,8,7,6,0,0,0,0,0,0,5,0,4,0});
+}
+
+static void TestV6Golden() {
+    // Compiled hfi_plat_bufs_v6.c, progressive split mode, one VPP pipe, VB2_MAX_FRAME=32.
+    const uint32_t rows[][5] = {
+        {kCodecH264,18,278528,18661888,39113984}, {kCodecHevc,18,250112,33061376,71409152},
+        {kCodecVp9,11,9068288,217088,324608}, {kCodecVp8,6,23040,264448,441856}
+    };
+    for (const auto& row : rows) for (unsigned i=0;i<2;i++) {
+        ParsedBufReqs p{}; CalcVenusV6DecBufReqs(row[0],i?1920:1280,i?1080:720,0,true,1,p);
+        CHECK(p.count==5 && p.items[0].count_min==row[1] && p.items[1].count_min==row[1]);
+        CHECK(p.items[0].size==(i?3248128U:1507328U) && p.items[1].size==(i?3133440U:1413120U));
+        CHECK(p.items[2].type==6 && p.items[2].size==(i?12533760U:5652480U));
+        CHECK(p.items[3].type==7 && p.items[3].size==row[3+i]);
+        CHECK(p.items[4].type==5 && p.items[4].size==row[2]);
+    }
+    CHECK(kPllAlphaValOff==0x40 && kPllOpmodeOff==0x38 && kPllCalLValOff==8 && kPllUserCtlOff==12);
+    CHECK(kVideoPll0CalL==0x44 && kVenusOpps[0].pllAlpha==0xd555 && kVenusOpps[0].rcgHidDiv==5);
+    for (unsigned i=0;i<=5;i++) { CHECK(OppAllowed(i,false)==(i<2)); CHECK(OppAllowed(i,true)==(i<5)); }
+    CHECK(ValidCb10Range(kVenusIovaBase,0x8000000) && !ValidCb10Range(kVenusIovaBase+1,4096));
+    CHECK(!ValidCb10Range(0xdffff000ULL,8192) && !ValidCb10Range(UINT64_MAX,4096));
+}
+
+static void TestDecodeState() {
+    using namespace epi::venus::drv;
+    DecodeSession d{}; d.dpbCount=1; d.dpbHeldRef[0]=true; d.dpbMaps[0].Iova=4096;
+    CHECK(!ReleaseReference(d,{8192,0,32}) && d.dpbHeldRef[0]);
+    CHECK(ReleaseReference(d,{4096,0,32}) && !ReleaseReference(d,{4096,0,32}));
+    d.opbCount=1; d.opbMaps[0].Iova=8192; d.opbHeldRef[0]=true; d.opbReady[0]=true;
+    CHECK(!ReleaseReference(d,{8192,0,0}) && !d.opbHeldRef[0]);
+    d.opbHeldRef[0]=true; d.opbReady[0]=false;
+    CHECK(ReleaseReference(d,{8192,0,0}));
+    CHECK(DecoderWorkMode(kCodecH264,1280,720,false)==1 && DecoderWorkMode(kCodecHevc,1920,1080,false)==2);
+    CHECK(DecoderWorkMode(kCodecH264,1920,1080,true)==1 && DecoderWorkMode(kCodecMpeg2,1920,1080,false)==1);
+    ReadyFrameMeta m{};
+    for (unsigned i=0;i<kReadyFifoCap;i++) { m.opbSlot=i; CHECK(PushReadyFrame(d,m)); }
+    CHECK(!PushReadyFrame(d,m)); d.eosReached=true; d.dpbHeldRef[0]=true;
+    CHECK(!ReleaseReference(d,{4096,0,32}) && !d.dpbHeldRef[0]);
+    for (unsigned i=0;i<kReadyFifoCap;i++) {
+        CHECK(!DrainComplete(d) && PopReadyFrame(d,m) && m.opbSlot==i);
+    }
+    CHECK(DrainComplete(d) && !PopReadyFrame(d,m));
+    auto g=CalcNv12Linear(2,2); std::vector<uint8_t> src(g.totalBytes+1);
+    src[1]=1; src[129]=2; src[1+g.yPlaneBytes]=3; uint8_t dst[6]{};
+    CHECK(PackLinearNv12(src.data(),g.totalBytes+1,1,g,true,dst,6)==6);
+    CHECK(dst[0]==1 && dst[2]==2 && dst[4]==3);
+    CHECK(!PackLinearNv12(src.data(),g.totalBytes,1,g,true,dst,5));
+    CHECK(!PackLinearNv12(src.data(),g.yPlaneBytes,0,g,true,dst,6));
+    uint32_t event[]={56,0x21001,9,0x1000003,0x1000002,1,0x700000e,28,1,2,4,6,1280,720};
+    ParsedSeqChange sc{}; auto bytes=reinterpret_cast<uint8_t*>(event);
+    CHECK(ParseEventSeqChanged(bytes,56,sc) && sc.cropX==4 && sc.cropY==6 && sc.cropW==1280 && sc.cropH==720);
+    for (uint32_t n=0;n<56;n++) { event[0]=n; CHECK(!ParseEventSeqChanged(bytes,n,sc)); }
+}
+
+static void TestBufferInformation() {
+    using namespace epi::venus::drv;
+    DecodeSession s{};
+    for (uint32_t code : {0x01001001U,0x01001002U,0x01001003U,0x01001004U,0x01001005U,0x01001fffU}) {
+        s.ebdReceived=false;
+        CHECK(CompleteBuffer(s,code,true) && s.ebdReceived && !s.sessionError);
+        CHECK(CompleteBuffer(s,code,false) && s.lastInfo==code && s.lastError==0);
+    }
+    CHECK(s.infoCount==12 && CompleteBuffer(s,0,true) && !s.sessionError);
+    CHECK(RecycleEmptyOutput(0,0,false) && s.readyCount==0);
+    CHECK(!RecycleEmptyOutput(0,kBufFlagEos,false));
+    CHECK(!RecycleEmptyOutput(0,kBufFlagReadOnly,false));
+    CHECK(!RecycleEmptyOutput(1,0,false));
+    CHECK(!RecycleEmptyOutput(0,0,true));
+    CHECK(!CompleteBuffer(s,0x1008,false) && s.sessionError && s.lastError==0x1008);
+    DecodeSession other{};
+    CHECK(!CompleteBuffer(other,0x01002000,true) && other.sessionError);
+}
+
+static void TestMediaCore() {
+    using namespace epi::mft;
+    Converter c;
+    Bytes out;
+    const Bytes avcc{1,100,0,31,0xff,0xe1,0,2,0x67,1,1,0,2,0x68,2};
+    const Bytes headers{0,0,0,1,0x67,1,0,0,0,1,0x68,2};
+    const Bytes idr{0,0,0,1,0x65,0x80};
+    const Bytes p{0,0,1,0x41,0x80};
+    CHECK(c.configure(Codec::H264,{}));
+    CHECK(c.convert(p,false,out) && out==p);
+    CHECK(c.configure(Codec::H264,avcc) && c.length==4 && c.header==headers);
+    CHECK(c.convert(p,false,out) && out==p && c.pending);
+    Bytes joined=headers; joined.insert(joined.end(),idr.begin(),idr.end());
+    CHECK(c.convert({0,0,0,2,0x65,0x80},false,out) && out==joined && !c.pending);
+    CHECK(c.convert({0,0,0,2,0x65,0x80},false,out) && out==idr);
+    CHECK(c.configure(Codec::H264,headers) && c.convert(joined,true,out) && out==joined);
+    CHECK(c.configure(Codec::H264,headers) && c.convert(idr,false,out) && out==joined);
+    Bytes two=avcc; two[4]=0xfd;
+    CHECK(c.configure(Codec::H264,two) && c.length==2);
+    CHECK(c.convert({0,2,0x65,0x80,0,2,0x41,0x40},false,out) && out.size()==joined.size()+6);
+    CHECK(!c.convert({0,9,0x65,0x80},false,out));
+    CHECK(!c.convert({0,0},false,out));
+    CHECK(!c.convert({},false,out));
+    CHECK(!c.convert(Bytes(maxAU+1,1),false,out));
+    for (size_t i=1;i<avcc.size();++i) CHECK(!c.configure(Codec::H264,Bytes(avcc.begin(),avcc.begin()+i)));
+    Bytes hvcc(23,0); hvcc[0]=1; hvcc[21]=3; hvcc[22]=3;
+    for (uint8_t t=32;t<=34;t++) hvcc.insert(hvcc.end(),{t,0,1,0,2,uint8_t(t<<1),1});
+    CHECK(c.configure(Codec::HEVC,hvcc) && c.header.size()==18);
+    CHECK(c.convert({0,0,0,3,0x26,1,0x80},false,out) && out.size()==25 && out[4]==0x40 && out[22]==0x26);
+    CHECK(c.convert({0,0,0,3,0x26,1,0x80},false,out) && out.size()==7);
+    for (size_t i=1;i<hvcc.size();++i) CHECK(!c.configure(Codec::HEVC,Bytes(hvcc.begin(),hvcc.begin()+i)));
+    const Bytes super{0x82,0x41,0x86,0x44,0xc1,2,2,0xc1};
+    CHECK(c.configure(Codec::VP9,{1}) && c.convert(super,false,out) && out==super);
+    Bytes ivf(44,0); memcpy(ivf.data(),"DKIF",4); ivf[6]=32; memcpy(ivf.data()+8,"VP90",4);
+    ivf[16]=25; ivf[20]=1; ivf[32]=8; ivf[36]=3;
+    ivf.insert(ivf.end(),super.begin(),super.end());
+    auto frames=epi::video::SplitIvf(ivf);
+    CHECK(frames.size()==1 && frames[0].offset==44 && frames[0].length==8 && frames[0].ptsUs==120000);
+    ivf.pop_back(); CHECK(epi::video::SplitIvf(ivf).empty());
+    CHECK(epi::video::SplitAnnexB(joined,false).size()==1);
+    Geometry g{1280,736,0,8,1280,720};
+    CHECK(g.valid() && g.bytes()==1413120);
+    g.y=18; CHECK(!g.valid() && !g.bytes());
+    g.y=0; g.w=1279; CHECK(!g.valid());
+    g.w=0xffffffffU; CHECK(!g.valid());
+    Tracker ts;
+    const auto first=ts.add({-100,111}),second=ts.add({222,333});
+    CHECK(ts.take(second,{}).duration==333);
+    CHECK(ts.take(first,{}).pts==-100);
+    CHECK(ts.take(first,{999,20}).pts==999);
+    for (int i=0;i<200;++i) ts.add({i,1});
+    CHECK(ts.entries.size()==128);
+    Flow f;
+    f.need(); CHECK(f.events.empty() && !f.accept());
+    f.running=true; f.need(); f.need();
+    CHECK(f.events.size()==1 && f.events.front()==Signal::Need && f.accept() && !f.accept());
+    f.publish(true); f.need();
+    CHECK(f.events.back()==Signal::Change && !f.credit && f.output);
+    f.renegotiated(); CHECK(f.events.back()==Signal::Have && !f.change);
+    f.output=false; f.need(); CHECK(f.credit);
+    f.end(); CHECK(!f.accept());
+    f.drain(); f.need(); CHECK(f.draining && !f.credit);
+    f.publish(false); f.output=false; f.complete();
+    CHECK(!f.draining && f.events.back()==Signal::Drained);
+    f.reset(); CHECK(f.events.empty() && !f.credit && !f.running);
+}
+
+int main() {
+    TestBufferInformation();
+    TestMediaCore();
+    TestV6Wire();
+    TestV6Golden();
+    TestDecodeState();
+    TestVideoGateReadback();
+    TestClocksAndOwnership();
+    TestPollingInterruptMask();
+    TestIris21HaltAxiQuirk();
+    TestCarveoutAndSmc();
+    TestRealVpu20ElfIfPresent();
+    TestHfiQueuesAndPackets();
+    TestDecodeHelpersAndParsers();
+    printf("venus_test: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

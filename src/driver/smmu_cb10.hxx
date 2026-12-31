@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT
+// Client of qcsmmu7325.sys for SM7325 Venus VPU CB10 (S1_VIDEO_HLOS, Client 0x04, Bank 0x0A).
+// Exact kernel interface ABI proven live on SM7325 in spacewar-camera (smmu_client.hxx).
+#pragma once
+
+#include <ntddk.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "../core/venus_elf.hxx"
+
+namespace epi::venus::smmu {
+
+constexpr GUID kClassGuid = {0x36079AE4, 0x78E8, 0x452D, {0xAF, 0x50, 0x0C, 0xFF, 0x78, 0xB2, 0xF1, 0xCA}};
+constexpr GUID kIfaceGuid = {0xB7DDB2A6, 0x7C10, 0x4129, {0x81, 0xCC, 0x4B, 0xC5, 0x2B, 0x48, 0xED, 0x95}};
+
+constexpr USHORT  kIfaceSize     = 0x190U;
+constexpr USHORT  kIfaceVersion  = 0U;
+constexpr ULONG   kIfaceTag      = 0x49554D4DU; // 'MMUI'
+constexpr ULONG   kVideoClientId = 0x04U;       // qcsmmu7325.inf 0\S2CB\0x04 (VIDEO)
+constexpr UCHAR   kVideoBankCb10 = 0x0AU;       // CB10 = S1_VIDEO_HLOS (SID 0x2180 / MASK 0x0020)
+constexpr ULONG   kMaxRecords    = 12U;
+constexpr ULONG64 kNoAddress     = 1ULL;
+constexpr ULONG64 kReserveUnit   = 0x4000ULL;
+constexpr ULONG   kReserveFlags  = 0x1E1U;      // RW, non-cached
+
+struct BankRecord {
+    UCHAR Bank;
+    void* Handle;
+    ULONG Flags;
+};
+
+struct BankList {
+    ULONG64    Count;
+    BankRecord Record[kMaxRecords];
+};
+static_assert(sizeof(BankRecord) == 0x18U && sizeof(BankList) == 0x128U, "qcsmmu7325 BankList ABI");
+
+struct Interface {
+    USHORT Size, Version;
+    void*  Context;
+    void     (*Reference)(void* context);
+    void     (*Dereference)(void* context);
+    ULONG  Tag;
+    NTSTATUS (*SetState)(void* context, BOOLEAN on);
+    NTSTATUS (*GetContextBankConfig)(void* context, ULONG client, BankList* out);
+    void*  Unused38[3];
+    void*    (*VcmCreate)(ULONG64 start, ULONG64 size, ULONG flags);
+    NTSTATUS (*VcmFree)(void* vcm);
+    void*    (*VcmReserve)(void* vcm, ULONG64 size, ULONG flags);
+    void*  Unused68[2];
+    NTSTATUS (*VcmUnreserve)(void* reservation);
+    void*  Unused80[2];
+    NTSTATUS (*VcmBack)(void* reservation, PMDL mdl);
+    NTSTATUS (*VcmUnBack)(void* reservation);
+    void*    (*VcmAssoc)(void* vcm, void* bank, ULONG flags);
+    NTSTATUS (*VcmDisassoc)(void* association);
+    NTSTATUS (*VcmActivate)(void* association);
+    NTSTATUS (*VcmDeactivate)(void* association);
+    ULONG64  (*VcmGetDevAddr)(void* reservation);
+    void*  UnusedC8[23];
+    BOOLEAN  (*IsIommu)(void);
+    void*  Unused188;
+};
+static_assert(sizeof(Interface) == kIfaceSize, "qcsmmu7325 Interface ABI");
+
+struct Mapping {
+    void*    Reservation = nullptr;
+    PMDL     Mdl         = nullptr;
+    uint8_t* Va          = nullptr;
+    uint32_t Size        = 0U;
+    uint32_t Iova        = 0U;
+    bool     Backed      = false;
+};
+
+class Cb10Client {
+public:
+    bool IsOpen() const noexcept { return m_queried && m_bank != nullptr; }
+    bool IsActive() const noexcept { return m_active; }
+    uint32_t BankCount() const noexcept { return m_bankCount; }
+
+    NTSTATUS OpenAndActivate() noexcept {
+        if (m_active) return STATUS_SUCCESS;
+
+        if (!m_queried) {
+            NTSTATUS st = OpenProvider();
+            if (!NT_SUCCESS(st)) return st;
+        }
+        if (!m_vcm) {
+            m_vcm = m_i.VcmCreate(kVenusIovaBase, kVenusIovaSize, 0U);
+            if (!m_vcm) return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (!m_assoc) {
+            m_assoc = m_i.VcmAssoc(m_vcm, m_bank, 0U);
+            if (!m_assoc) return STATUS_UNSUCCESSFUL;
+        }
+        if (!m_powered) {
+            NTSTATUS st = m_i.SetState(m_i.Context, TRUE);
+            if (!NT_SUCCESS(st)) return st;
+            m_powered = true;
+        }
+        if (!m_active) {
+            NTSTATUS st = m_i.VcmActivate(m_assoc);
+            if (!NT_SUCCESS(st)) return st;
+            m_active = true;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    // Allocates write-combined (< 4 GiB) pages and maps them into CB10 [0x25800000..0xE0000000).
+    NTSTATUS AllocAndMap(uint32_t sizeBytes, Mapping& out) noexcept {
+        out = {};
+        if (!m_active || !m_vcm || sizeBytes == 0U || sizeBytes > kVenusIovaSize) return STATUS_INVALID_DEVICE_STATE;
+        const uint32_t aligned = (sizeBytes + static_cast<uint32_t>(kReserveUnit - 1ULL))
+                               & ~static_cast<uint32_t>(kReserveUnit - 1ULL);
+
+        PHYSICAL_ADDRESS low{}, high{}, skip{};
+        high.QuadPart = static_cast<LONGLONG>(kMaxPhysAddr32);
+        PMDL mdl = MmAllocatePagesForMdlEx(
+            low, high, skip, aligned, MmWriteCombined,
+            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_PREFER_CONTIGUOUS);
+        if (!mdl) {
+            mdl = MmAllocatePagesForMdlEx(low, high, skip, aligned, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+        }
+        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+
+        PVOID va = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+        if (!va) {
+            MmFreePagesFromMdl(mdl);
+            ExFreePool(mdl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlZeroMemory(va, aligned);
+        KeMemoryBarrier();
+
+        void* res = m_i.VcmReserve(m_vcm, aligned, kReserveFlags);
+        if (!res) {
+            MmFreePagesFromMdl(mdl);
+            ExFreePool(mdl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        NTSTATUS st = m_i.VcmBack(res, mdl);
+        if (!NT_SUCCESS(st)) {
+            (void)m_i.VcmUnreserve(res);
+            MmFreePagesFromMdl(mdl);
+            ExFreePool(mdl);
+            return st;
+        }
+
+        const ULONG64 da = m_i.VcmGetDevAddr(res);
+        if (da == kNoAddress || !ValidCb10Range(da, aligned)) {
+            // Never free physical pages still reachable through the IOMMU.
+            if (NT_SUCCESS(m_i.VcmUnBack(res))) {
+                (void)m_i.VcmUnreserve(res);
+                MmFreePagesFromMdl(mdl);
+                ExFreePool(mdl);
+            }
+            return STATUS_INVALID_ADDRESS;
+        }
+
+        out.Reservation = res;
+        out.Mdl         = mdl;
+        out.Va          = static_cast<uint8_t*>(va);
+        out.Size        = aligned;
+        out.Iova        = static_cast<uint32_t>(da);
+        out.Backed      = true;
+        return STATUS_SUCCESS;
+    }
+
+    bool UnmapAndFree(Mapping& m) noexcept {
+        if (!m.Reservation && !m.Mdl) return true;
+        bool ok = true;
+        if (m.Backed && m.Reservation && m_i.VcmUnBack) {
+            if (!NT_SUCCESS(m_i.VcmUnBack(m.Reservation))) ok = false;
+            else m.Backed = false;
+        }
+        if (ok && m.Reservation && m_i.VcmUnreserve) {
+            if (!NT_SUCCESS(m_i.VcmUnreserve(m.Reservation))) ok = false;
+            else m.Reservation = nullptr;
+        }
+        if (ok && m.Mdl) {
+            MmFreePagesFromMdl(m.Mdl);
+            ExFreePool(m.Mdl);
+            m.Mdl = nullptr;
+            m.Va = nullptr;
+            m.Iova = 0U;
+            m.Size = 0U;
+        }
+        return ok;
+    }
+
+    void DeactivateAndClose() noexcept {
+        if (m_active && m_assoc && m_i.VcmDeactivate) {
+            (void)m_i.VcmDeactivate(m_assoc);
+            m_active = false;
+        }
+        if (m_powered && m_i.SetState) {
+            (void)m_i.SetState(m_i.Context, FALSE);
+            m_powered = false;
+        }
+        if (m_assoc && m_i.VcmDisassoc) {
+            (void)m_i.VcmDisassoc(m_assoc);
+            m_assoc = nullptr;
+        }
+        if (m_vcm && m_i.VcmFree) {
+            (void)m_i.VcmFree(m_vcm);
+            m_vcm = nullptr;
+        }
+        if (m_queried && m_i.Dereference) {
+            m_i.Dereference(m_i.Context);
+            m_queried = false;
+        }
+        if (m_file) {
+            ObDereferenceObject(m_file);
+            m_file = nullptr;
+        }
+        m_bank = nullptr;
+        m_bankCount = 0U;
+        RtlZeroMemory(&m_i, sizeof(m_i));
+    }
+
+private:
+    NTSTATUS OpenProvider() noexcept {
+        PWSTR list = nullptr;
+        NTSTATUS st = IoGetDeviceInterfaces(&kClassGuid, nullptr, 0U, &list);
+        if (!NT_SUCCESS(st)) return st;
+        if (!list || list[0] == L'\0') {
+            if (list) ExFreePool(list);
+            return STATUS_NOT_FOUND;
+        }
+        UNICODE_STRING name{};
+        RtlInitUnicodeString(&name, list);
+        PDEVICE_OBJECT dev = nullptr;
+        st = IoGetDeviceObjectPointer(&name, FILE_ALL_ACCESS, &m_file, &dev);
+        ExFreePool(list);
+        if (!NT_SUCCESS(st)) {
+            m_file = nullptr;
+            return st;
+        }
+
+        KEVENT done{};
+        IO_STATUS_BLOCK iosb{};
+        KeInitializeEvent(&done, NotificationEvent, FALSE);
+        PIRP irp = IoBuildSynchronousFsdRequest(IRP_MJ_PNP, dev, nullptr, 0, nullptr, &done, &iosb);
+        if (!irp) {
+            ObDereferenceObject(m_file);
+            m_file = nullptr;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
+        sp->MajorFunction = IRP_MJ_PNP;
+        sp->MinorFunction = IRP_MN_QUERY_INTERFACE;
+        sp->Parameters.QueryInterface.InterfaceType         = &kIfaceGuid;
+        sp->Parameters.QueryInterface.Size                  = kIfaceSize;
+        sp->Parameters.QueryInterface.Version               = kIfaceVersion;
+        sp->Parameters.QueryInterface.Interface             = reinterpret_cast<PINTERFACE>(&m_i);
+        sp->Parameters.QueryInterface.InterfaceSpecificData = nullptr;
+
+        st = IoCallDriver(dev, irp);
+        if (st == STATUS_PENDING) {
+            (void)KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+            st = iosb.Status;
+        }
+        if (!NT_SUCCESS(st)) {
+            ObDereferenceObject(m_file);
+            m_file = nullptr;
+            return st;
+        }
+        m_queried = true;
+
+        if (m_i.Size != kIfaceSize || m_i.Version != kIfaceVersion || m_i.Tag != kIfaceTag ||
+            !m_i.Dereference || !m_i.GetContextBankConfig || !m_i.VcmCreate || !m_i.VcmAssoc || !m_i.VcmActivate ||
+            !m_i.VcmUnBack || !m_i.VcmUnreserve || !m_i.VcmDeactivate || !m_i.VcmDisassoc || !m_i.VcmFree ||
+            !m_i.VcmReserve || !m_i.VcmBack || !m_i.VcmGetDevAddr || !m_i.SetState || !m_i.IsIommu ||
+            m_i.IsIommu() != 0) {
+            DeactivateAndClose();
+            return STATUS_REVISION_MISMATCH;
+        }
+
+        BankList banks{};
+        st = m_i.GetContextBankConfig(m_i.Context, kVideoClientId, &banks);
+        if (!NT_SUCCESS(st)) {
+            DeactivateAndClose();
+            return st;
+        }
+        m_bankCount = static_cast<uint32_t>(banks.Count);
+        for (ULONG n = 0; n < m_bankCount && n < kMaxRecords; ++n) {
+            if (banks.Record[n].Bank == kVideoBankCb10 && banks.Record[n].Handle) {
+                m_bank = banks.Record[n].Handle;
+                break;
+            }
+        }
+        if (!m_bank) {
+            DeactivateAndClose();
+            return STATUS_NOT_FOUND;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    PFILE_OBJECT m_file      = nullptr;
+    Interface    m_i         = {};
+    bool         m_queried   = false;
+    void*        m_bank      = nullptr;
+    uint32_t     m_bankCount = 0U;
+    void*        m_vcm       = nullptr;
+    void*        m_assoc     = nullptr;
+    bool         m_powered   = false;
+    bool         m_active    = false;
+};
+
+} // namespace epi::venus::smmu

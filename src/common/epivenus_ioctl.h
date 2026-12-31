@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+// Shared user/kernel IOCTL ABI for EpiVenus.sys (SM7325 / SC7280 Venus IRIS2_1 VPU).
+#pragma once
+
+#include <stdint.h>
+
+#ifndef CTL_CODE
+#include <winioctl.h>
+#endif
+
+#define FILE_DEVICE_EPIVENUS 0x0000800BU
+
+#define EPIVENUS_ABI_VERSION 4U
+
+// Core bring-up & diagnostic IOCTLs
+#define IOCTL_EPIVENUS_GET_DIAG \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x800U, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_EPIVENUS_PROBE \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x801U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_SHUTDOWN \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x802U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Stage 1 / Stage 2 Hardware Decode Session IOCTLs (used by epivenusctl & EpiVenusMft.dll)
+#define IOCTL_EPIVENUS_DEC_OPEN \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x810U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_DEC_SUBMIT \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x811U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_DEC_DEQUEUE \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x812U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_DEC_FLUSH \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x813U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define IOCTL_EPIVENUS_DEC_CLOSE \
+    CTL_CODE(FILE_DEVICE_EPIVENUS, 0x814U, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+// Codec IDs (matching Qualcomm HFI_VIDEO_CODEC_*)
+#define EPIVENUS_CODEC_H264          0x00000002U
+#define EPIVENUS_CODEC_MPEG2         0x00000010U
+#define EPIVENUS_CODEC_VP8           0x00001000U
+#define EPIVENUS_CODEC_HEVC          0x00002000U
+#define EPIVENUS_CODEC_VP9           0x00004000U
+
+// Submit / Dequeue frame flags
+#define EPIVENUS_FRAME_EOS           0x00000001U
+#define EPIVENUS_FRAME_CODECCONFIG   0x00000080U
+#define EPIVENUS_FRAME_KEYFRAME      0x00000020U
+#define EPIVENUS_FRAME_DATACORRUPT   0x00000008U
+
+// High clocks require a separately verified MMCX voltage vote.
+#define EPIVENUS_FORCE_OPP 0x80000000U
+#define EPIVENUS_LINUX_DEBUG 0x40000000U
+#define EPIVENUS_STOP_OPEN 1U
+#define EPIVENUS_STOP_LOAD 2U
+#define EPIVENUS_STOP_START 3U
+// Probe request flags
+#define EPIVENUS_PROBE_CLOCKS_ONLY   0x00000001U
+#define EPIVENUS_PROBE_SMMU_ONLY     0x00000002U
+#define EPIVENUS_PROBE_FULL_BOOT     0x00000004U
+#define EPIVENUS_PROBE_KEEP_UP       0x00000008U
+#define EPIVENUS_PROBE_SKIP_MP_VAR   0x00000010U
+
+// Live state flags
+#define EPIVENUS_FLAG_MMIO_MAPPED    0x00000001U
+#define EPIVENUS_FLAG_CLOCKS_ON      0x00000002U
+#define EPIVENUS_FLAG_SMMU_OPEN      0x00000004U
+#define EPIVENUS_FLAG_SMMU_ACTIVE    0x00000008U
+#define EPIVENUS_FLAG_QUEUE_MAPPED   0x00000010U
+#define EPIVENUS_FLAG_TREE_OPEN      0x00000020U
+#define EPIVENUS_FLAG_PAS_BOOTED     0x00000040U
+#define EPIVENUS_FLAG_MP_VAR_OK      0x00000080U
+#define EPIVENUS_FLAG_CORE_BOOTED    0x00000100U
+#define EPIVENUS_FLAG_HFI_READY      0x00000200U
+#define EPIVENUS_FLAG_MVS0_HW_CTRL   0x00000400U
+#define EPIVENUS_FLAG_SESSION_OPEN   0x00000800U
+
+enum EpiVenusStep : uint32_t {
+    EPIVENUS_STEP_NONE          = 0,
+    EPIVENUS_STEP_MAP_MMIO      = 1,
+    EPIVENUS_STEP_GCC_CLKS      = 2,
+    EPIVENUS_STEP_TBU_CLKS      = 3,
+    EPIVENUS_STEP_VIDEO_PLL0    = 4,
+    EPIVENUS_STEP_IRIS_RCG      = 5,
+    EPIVENUS_STEP_MVSC_GDSC     = 6,
+    EPIVENUS_STEP_MVSC_CLKS     = 7,
+    EPIVENUS_STEP_MVS0_GDSC     = 8,
+    EPIVENUS_STEP_MVS0_CLKS     = 9,
+    EPIVENUS_STEP_SMMU_OPEN     = 10,
+    EPIVENUS_STEP_SMMU_MAP      = 11,
+    EPIVENUS_STEP_FW_READ       = 12,
+    EPIVENUS_STEP_FW_ELF        = 13,
+    EPIVENUS_STEP_TREE_OPEN     = 14,
+    EPIVENUS_STEP_PAS_INIT      = 15,
+    EPIVENUS_STEP_PAS_MEM_SETUP = 16,
+    EPIVENUS_STEP_FW_COPY       = 17,
+    EPIVENUS_STEP_PAS_AUTH      = 18,
+    EPIVENUS_STEP_MP_VIDEO_VAR  = 19,
+    EPIVENUS_STEP_BOOT_CORE     = 20,
+    EPIVENUS_STEP_HFI_SYS_INIT  = 21,
+    EPIVENUS_STEP_HFI_IMG_VER   = 22,
+    EPIVENUS_STEP_HFI_PROPS     = 23,
+    EPIVENUS_STEP_HFI_PING      = 24,
+    EPIVENUS_STEP_PC_PREP       = 25,
+    EPIVENUS_STEP_HALT_AXI      = 26,
+    EPIVENUS_STEP_PAS_SHUTDOWN  = 27,
+    EPIVENUS_STEP_DONE          = 28,
+    EPIVENUS_STEP_DEC_INIT      = 29,
+    EPIVENUS_STEP_DEC_PROPS     = 30,
+    EPIVENUS_STEP_DEC_INTBUFS   = 31,
+    EPIVENUS_STEP_DEC_LOAD_RES  = 32,
+    EPIVENUS_STEP_DEC_START     = 33,
+    EPIVENUS_STEP_DEC_RECONFIG  = 34,
+    EPIVENUS_STEP_DEC_ETB       = 35,
+    EPIVENUS_STEP_DEC_FTB       = 36,
+    EPIVENUS_STEP_DEC_FLUSH     = 37,
+    EPIVENUS_STEP_DEC_STOP      = 38,
+};
+
+#pragma pack(push, 8)
+struct EPIVENUS_PROBE_IN {
+    uint32_t abiVersion;
+    uint32_t flags;
+    uint64_t fwCarveoutAddr;
+    uint32_t fwCarveoutSize;
+    uint32_t oppIndex;
+    wchar_t  fwPath[260];
+};
+
+struct EPIVENUS_DIAG_OUT {
+    uint32_t abiVersion;
+    uint32_t structSize;
+    uint32_t flags;
+    uint32_t lastStep;
+    uint32_t lastNtStatus;
+    uint32_t lastRawError;
+    uint32_t lastFailAddr;
+    uint32_t lastFailVal;
+
+    uint32_t ownedGccMask;
+    uint32_t ownedVideoCcMask;
+    uint32_t ownedGdscMask;
+    uint32_t pll0Mode;
+    uint32_t mvscGdsc;
+    uint32_t mvs0Gdsc;
+    uint32_t irisClkCmd;
+    uint32_t irisClkCfg;
+
+    uint32_t smmuBankCount;
+    uint32_t smmuCb10Found;
+    uint32_t ifaceqIova;
+    uint32_t sfrIova;
+    uint32_t smmuSctlrBefore;
+    uint32_t smmuSctlrAfter;
+    uint32_t smmuFsr;
+    uint32_t reserved0;
+
+    uint64_t fwLoadPhysAddr;
+    uint32_t fwCarveoutSize;
+    uint32_t fwFileSize;
+    uint32_t fwMdtBytes;
+    uint32_t fwLoadSegCount;
+    uint32_t wrapperHwVersion;
+    uint32_t sciaCmdArg0;
+    uint32_t wrapperIntrStatus;
+    uint32_t tzCpuStatus;
+
+    uint32_t hfiCmdCount;
+    uint32_t hfiMsgCount;
+    uint32_t hfiDbgCount;
+    uint32_t hfiSysInitError;
+    uint32_t decCodecMask;
+    uint32_t encCodecMask;
+    uint32_t pingAckData;
+    uint32_t pcPrepError;
+
+    char     fwImageVersion[128];
+    char     lastDbgMsg[256];
+    uint32_t lastDecodeStep;
+    uint32_t lastCmdType;
+    uint32_t lastMsgType;
+    uint32_t closeStatus;
+    char     sfrMsg[128];
+    uint32_t lastProperty;
+    uint32_t lastPropertyArg0;
+    uint32_t lastPropertyArg1;
+    uint32_t lastEventId;
+    uint32_t lastEventData1;
+    uint32_t lastEventData2;
+};
+
+struct EPIVENUS_DEC_OPEN_IN {
+    uint32_t abiVersion;
+    uint32_t codec;       // EPIVENUS_CODEC_H264 / HEVC / VP9 / VP8 / MPEG2
+    uint32_t initWidth;   // Initial hint (0 -> 1280)
+    uint32_t initHeight;  // Initial hint (0 -> 720)
+    uint32_t oppIndex;    // 0 by default, 2..4 require EPIVENUS_FORCE_OPP
+    uint32_t flags; // optional STOP phase in low two bits
+};
+
+struct EPIVENUS_DEC_OPEN_OUT {
+    uint32_t sessionId;
+    uint32_t ntStatus;
+    uint32_t rawError;
+    uint32_t failStep;
+    uint32_t width;
+    uint32_t height;
+    uint32_t yStride;
+    uint32_t yScanlines;
+    uint32_t nv12Size;
+    uint32_t dpbSize;
+    uint32_t dpbCount;
+    uint32_t opbCount;
+};
+
+struct EPIVENUS_DEC_SUBMIT_IN {
+    uint32_t sessionId;
+    uint32_t flags;       // EPIVENUS_FRAME_EOS / CODECCONFIG
+    uint64_t timestampUs;
+    uint32_t dataBytes;   // Number of compressed bytes immediately following this header
+    uint32_t timeoutMs;   // Wait budget for EBD + any reconfig (default 1000 ms)
+    // Followed by uint8_t bitstream[dataBytes]
+};
+
+struct EPIVENUS_DEC_SUBMIT_OUT {
+    uint32_t ntStatus;
+    uint32_t rawError;
+    uint32_t failStep;
+    uint32_t reconfigCount;
+    uint32_t width;
+    uint32_t height;
+    uint32_t yStride;
+    uint32_t yScanlines;
+    uint32_t nv12Size;
+    uint32_t readyFrames;
+    uint32_t eosReached;
+    uint32_t reserved;
+};
+
+struct EPIVENUS_DEC_DEQUEUE_IN {
+    uint32_t sessionId;
+    uint32_t timeoutMs;
+    uint32_t packTightNv12; // 1 = strip 128/32 padding into tight W*H*3/2 NV12; 0 = raw strided Venus NV12
+    uint32_t reserved;
+};
+
+struct EPIVENUS_DEC_DEQUEUE_OUT {
+    uint32_t ntStatus;
+    uint32_t rawError;
+    uint32_t hasFrame;
+    uint32_t eosReached;
+    uint32_t width;
+    uint32_t height;
+    uint32_t yStride;
+    uint32_t yScanlines;
+    uint32_t cropX;
+    uint32_t cropY;
+    uint32_t cropW;
+    uint32_t cropH;
+    uint64_t timestampUs;
+    uint32_t flags;
+    uint32_t pictureType;
+    uint32_t payloadBytes; // Bytes of NV12 data immediately following this header
+    uint32_t readyRemaining;
+    // Followed by uint8_t nv12[payloadBytes]
+};
+
+struct EPIVENUS_DEC_SESSION_ID_IN {
+    uint32_t sessionId;
+    uint32_t flags;
+};
+#pragma pack(pop)
