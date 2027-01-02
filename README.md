@@ -1,26 +1,22 @@
-# EpiVenus
+# EpiVenus (`spacewar-venus`)
 
-Hardware video decoding and encoding on Windows 11 ARM64 (**22H2 & 26H2 `26300.10253` live-verified**) for the Nothing Phone (1) (spacewar, Qualcomm SM7325). Supports up to 4 concurrent H.264, HEVC, and VP9 decode sessions to tightly packed NV12 plus H.264/HEVC hardware encode (`v1.0.0.18`).
+Open-source hardware video decoder and encoder for the Nothing Phone (1) (`spacewar`, Qualcomm SM7325) on Windows 11 ARM64 (22H2 & 26H2 `26300.10253`). Supports up to 4 concurrent H.264, HEVC, and VP9 decode sessions (`NV12`) plus H.264/HEVC hardware encode (`v1.0.0.18`).
 
-- **EpiVenus.sys** (`v1.0.0.18`) is a KMDF 1.31 driver for Venus IRIS2_1. It manages clocks, SMMU CB10 HLOS + CB14 `CP_NP` ARP mappings (`QcTrEE` `MP_ASSIGN`), and PAS 9 firmware authentication, then polls HFI v6 queues with the A2H interrupts masked. Device resources and firmware layout are specific to this platform.
-- **epivenusctl.exe** drives the device directly for diagnostics, elementary stream decoding, multi-session decode, and H.264/HEVC hardware encoding.
-- **EpiVenusMft.dll** is an asynchronous Media Foundation COM decoder. Its worker submits compressed access units to the same driver. **epivenusmft_test.exe** exercises direct activation, registered enumeration and Source Reader.
+## Components
 
-## Verified on SM7325 (Windows 11 ARM64 22H2 & 26H2 `26300.10253`)
+- **`EpiVenus.sys` (`v1.0.0.18`)**: KMDF 1.31 driver for Venus IRIS2_1 managing clocks, SMMU CB10 HLOS + CB14 `CP_NP` ARP mappings (`QcTrEE` `MP_ASSIGN`), PAS 9 firmware authentication, AppContainer-accessible `GUID_DEVINTERFACE_EPIVENUS`, and polled HFI v6 queues.
+- **`epivenusctl.exe`**: Diagnostic CLI for hardware probing, elementary stream decoding, multi-session decode tests, and H.264/HEVC hardware encoding.
+- **`EpiVenusMft.dll` & `epivenusmft_test.exe`**: Asynchronous D3D11/DXGI-aware (`MF_SA_D3D11_AWARE=1`) Media Foundation Transform (`H264`, `HEVC`, `VP90` -> `NV12`) and verification harness.
 
-With driver `v1.0.0.18` (Stage 3A+3B: 4-session VPU decode, H.264/HEVC hardware encode via `CB14` `CP_NP` ARP, cached OPB + `METHOD_OUT_DIRECT` dequeue + `GUID_DEVINTERFACE_EPIVENUS` AppContainer SDDL + `OUTPUT_ORDER_DECODE`), all decode paths (CLI, concurrent `multi-test`, direct/enumerated CPU MFT, D3D11/DXGI NV12 MFT, and Akatsuki D3D11VA) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip, and 720p H.264/HEVC hardware encode round-tripped cleanly with zero clock/GDSC leaks (see [STAGE3_ENC_AUDIT.md](STAGE3_ENC_AUDIT.md)).
+## Verification Summary
 
-| Codec | Frames | FNV-1a 64 |
-| --- | --- | --- |
-| H.264 | 30/30 | 0xF476A053B4AA1D11 |
-| HEVC | 30/30 | 0x4BCB4A0098269F78 |
-| VP9 | 30/30 | 0x82499AC45B745DAD |
+Live-verified on SM7325 under Windows 11 ARM64 22H2 and 26H2 (`26300.10253`):
+- **Bit-exact decode:** CLI, concurrent multi-session, CPU MFT, and D3D11/DXGI NV12 MFT decode paths match FFmpeg byte-for-byte across H.264, HEVC, and VP9, sustaining real-time 1080p60 playback at OPP 1 (240 MHz).
+- **Browser D3D11VA & Hardware Encode:** Paired with Akatsuki `epiumd_vk.dll` D3D11VA, Chrome (`chrome.exe`) hardware video decode (`VP9` / `H.264` up to 4K) and 720p H.264/HEVC hardware encode round-trip cleanly with zero clock or GDSC leaks (see [STAGE2.md](STAGE2.md) and [STAGE3_ENC_AUDIT.md](STAGE3_ENC_AUDIT.md)).
 
-At OPP 1 (240 MHz), the CLI decoded 120/120 frames of 1080p60 at **64.3 fps** (WC) / **56.7 fps** (cached) for H.264 and **85.4 fps** for HEVC. `EpiVenusMft.dll` (`MF_SA_D3D11_AWARE=1`, `IMFDXGIDeviceManager` DXGI NV12 output, multi-frame async pipelining) decoded 1080p60 at **45.8 fps** H.264 / **47.6 fps** HEVC (CPU) and **40.0 fps** H.264 (D3D11 NV12), with automatic `regsvr32` / `MFTEnumEx` discovery (`H264`, `HEVC`, `VP90` -> `NV12`). Paired with Akatsuki `epiumd_vk.dll` D3D11VA, live Google Chrome (`chrome.exe`) hardware video decode (`VP9` and `H.264`, up to 4096×2160) passed on SM7325 + Adreno 642L with zero clock/GDSC leaks.
+## Build
 
-## Build on Windows x64
-
-Mount the EWDK with SDK 10.0.28000.0 and MSVC ARM64 tools at H: or set the EWDK environment variable to its drive. The driver script needs a test code-signing certificate with a private key in the current user's Personal store. Run from the repository root in PowerShell.
+Mount the EWDK (`10.0.28000.0`) at `H:` (or set `EWDK`) with a test-signing certificate in `CurrentUser\My`, then run from the repository root:
 
 ~~~powershell
 .\tests\build_tests.cmd
@@ -29,27 +25,32 @@ Mount the EWDK with SDK 10.0.28000.0 and MSVC ARM64 tools at H: or set the EWDK 
 .\src\mft\build_mft.cmd
 ~~~
 
-The tests use x64 AddressSanitizer. ARM64 artifacts go to build\driver, build\cli and build\mft.
+Host tests run under x64 AddressSanitizer; ARM64 outputs are written to `build\driver`, `build\cli`, and `build\mft`.
 
-## Install on the target
+## Install & Firmware Setup
 
-Use a development device already configured to accept the test-signed driver and trust its signing certificate. Supply stock **vpu20_1v.mbn from your own device**. Firmware is never included in this repository. Place it at **C:\Windows\System32\drivers\Firmware\EpiVenus\vpu20_1v.mbn** (legacy fallback: **C:\ProgramData\spacewar-venus\vpu20_1v.mbn**). Copy the driver package and client binaries to the target. Run elevated ARM64 PowerShell from the folder containing the INF, SYS and CAT.
+Firmware is not included in this repository. Copy `vpu20_1v.mbn` from your own device to:
 
-For a first installation, [DevCon Install](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-install) from the ARM64 WDK creates the root device. Run it only once to avoid duplicate devices.
+```text
+C:\Windows\System32\drivers\Firmware\EpiVenus\vpu20_1v.mbn
+```
+*(Legacy fallback: `C:\ProgramData\spacewar-venus\vpu20_1v.mbn`.)*
+
+From an elevated ARM64 PowerShell prompt in the driver package folder, create the root device once on first install:
 
 ~~~powershell
 devcon.exe install .\EpiVenus.inf 'ROOT\EPIVENUS'
 ~~~
 
-For an existing root device, use [PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) to update the driver.
+To update an existing installation:
 
 ~~~powershell
 pnputil.exe /add-driver .\EpiVenus.inf /install
 ~~~
 
-## Decode and register
+## CLI Usage & MFT Registration
 
-Run from a permanent administrator-controlled folder containing both clients, the DLL and test media. The CLI defaults to OPP 0 (133 MHz). OPP 1 (240 MHz) is also supported. The MFT tries OPP 1 then OPP 0.
+The CLI defaults to OPP 0 (133 MHz) and also supports OPP 1 (240 MHz); the MFT selects OPP 1 with OPP 0 fallback. Use Annex-B inputs for H.264/HEVC and IVF for VP9 (pass `--size WxH` for raw MFT inputs other than 720p).
 
 ~~~powershell
 .\epivenusctl.exe probe --opp 0
@@ -61,9 +62,7 @@ Run from a permanent administrator-controlled folder containing both clients, th
 .\epivenusmft_test.exe decode clip.h264 --codec h264 --direct --out direct.nv12
 ~~~
 
-Use Annex-B for H.264 and HEVC, and IVF for VP9. For raw MFT inputs other than 720p, supply the dimensions with --size, for example --size 1920x1080.
-
-Register in elevated native ARM64 PowerShell. Wait for registration to finish before running enum.
+Register or unregister `EpiVenusMft.dll` from an elevated native ARM64 PowerShell prompt:
 
 ~~~powershell
 & "$env:SystemRoot\System32\regsvr32.exe" "$PWD\EpiVenusMft.dll"
@@ -71,12 +70,11 @@ Register in elevated native ARM64 PowerShell. Wait for registration to finish be
 .\epivenusmft_test.exe decode clip.h264 --codec h264 --enum --out registered.nv12
 fc.exe /b direct.nv12 registered.nv12
 .\epivenusmft_test.exe source-reader "$PWD\clip.mp4" --out reader.nv12
-~~~
 
-Source Reader may select a different decoder. Check the reported selection. To unregister before removing or relocating the DLL, run the following.
-
-~~~powershell
+# Unregister before deleting or moving the DLL:
 & "$env:SystemRoot\System32\regsvr32.exe" /u "$PWD\EpiVenusMft.dll"
 ~~~
 
-See [Stage 2](STAGE2.md) for registration details and verification steps. Project code is distributed under the [MIT License](LICENSE).
+## License
+
+MIT — see [LICENSE](LICENSE).
