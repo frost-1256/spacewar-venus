@@ -1,14 +1,14 @@
 # EpiVenus
 
-Hardware video decoding on Windows 11 ARM64 for the Nothing Phone (1) (spacewar, Qualcomm SM7325). H.264, HEVC and VP9 decode to tightly packed NV12.
+Hardware video decoding and encoding on Windows 11 ARM64 (**22H2 & 26H2 `26300.10253` live-verified**) for the Nothing Phone (1) (spacewar, Qualcomm SM7325). Supports up to 4 concurrent H.264, HEVC, and VP9 decode sessions to tightly packed NV12 plus H.264/HEVC hardware encode (`v1.0.0.18`).
 
-- **EpiVenus.sys** is a KMDF 1.31 driver for Venus IRIS2_1. It manages clocks, SMMU CB10 mappings and PAS 9 firmware authentication, then polls HFI v6 queues with the A2H interrupts masked. Device resources and firmware layout are specific to this platform.
-- **epivenusctl.exe** drives the ABI 4 device directly for diagnostics and elementary stream decoding.
+- **EpiVenus.sys** (`v1.0.0.18`) is a KMDF 1.31 driver for Venus IRIS2_1. It manages clocks, SMMU CB10 HLOS + CB14 `CP_NP` ARP mappings (`QcTrEE` `MP_ASSIGN`), and PAS 9 firmware authentication, then polls HFI v6 queues with the A2H interrupts masked. Device resources and firmware layout are specific to this platform.
+- **epivenusctl.exe** drives the device directly for diagnostics, elementary stream decoding, multi-session decode, and H.264/HEVC hardware encoding.
 - **EpiVenusMft.dll** is an asynchronous Media Foundation COM decoder. Its worker submits compressed access units to the same driver. **epivenusmft_test.exe** exercises direct activation, registered enumeration and Source Reader.
 
-## Verified on SM7325
+## Verified on SM7325 (Windows 11 ARM64 22H2 & 26H2 `26300.10253`)
 
-With driver 1.0.0.13 (ABI v5, cached OPB + `METHOD_OUT_DIRECT` dequeue + `GUID_DEVINTERFACE_EPIVENUS` AppContainer SDDL + `OUTPUT_ORDER_DECODE`), all paths (CLI, direct/enumerated CPU MFT, D3D11/DXGI NV12 MFT, and Akatsuki D3D11VA) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip.
+With driver `v1.0.0.18` (Stage 3A+3B: 4-session VPU decode, H.264/HEVC hardware encode via `CB14` `CP_NP` ARP, cached OPB + `METHOD_OUT_DIRECT` dequeue + `GUID_DEVINTERFACE_EPIVENUS` AppContainer SDDL + `OUTPUT_ORDER_DECODE`), all decode paths (CLI, concurrent `multi-test`, direct/enumerated CPU MFT, D3D11/DXGI NV12 MFT, and Akatsuki D3D11VA) matched FFmpeg byte for byte across 41,472,000 NV12 bytes per 1280×720 clip, and 720p H.264/HEVC hardware encode round-tripped cleanly with zero clock/GDSC leaks (see [STAGE3_ENC_AUDIT.md](STAGE3_ENC_AUDIT.md)).
 
 | Codec | Frames | FNV-1a 64 |
 | --- | --- | --- |
